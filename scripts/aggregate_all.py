@@ -49,9 +49,26 @@ def pose_rows(conf):
     return rows
 
 
-print("=== pose AUC (mean/median over testsets) ===")
-for conf in args.configs:
-    rows = pose_rows(conf)
+def intersect_rows(rows_by_conf):
+    """Restrict every config's rows to the testsets present in ALL configs
+    that produced any results (arms with zero results are left out of the
+    intersection instead of emptying it). Missing testsets = crashed runs,
+    and crashes correlate with the arm, so means over unequal sets are not
+    comparable. Prints what was dropped."""
+    nonempty = [set(rows) for rows in rows_by_conf.values() if rows]
+    if not nonempty:
+        return rows_by_conf
+    common = set.intersection(*nonempty)
+    for conf, rows in rows_by_conf.items():
+        dropped = sorted(set(rows) - common)
+        if dropped:
+            print(f"  [{conf}: dropping {len(dropped)} testsets missing elsewhere: {', '.join(dropped)}]")
+    return {conf: {k: rows[k] for k in common} for conf, rows in rows_by_conf.items()}
+
+
+print("=== pose AUC (mean/median over common testsets) ===")
+rows_by_conf = intersect_rows({conf: pose_rows(conf) for conf in args.configs})
+for conf, rows in rows_by_conf.items():
     if not rows:
         print(f"{conf:<{width}} no results found")
         continue
@@ -61,9 +78,11 @@ for conf in args.configs:
     cols = list(zip(*rows.values()))
     print(f"{conf:<{width}} n={len(rows):<4}" + "  ".join(f"{mean(c):6.2f}/{median(c):6.2f}" for c in cols))
 
-print("\n=== NVS (full-frame, mean/median over scenes) ===")
-for conf in args.configs:
-    rows = collect(exp_dir, args.mode, conf, scenes=args.scenes, iterations=args.iterations)
+print("\n=== NVS (full-frame, mean/median over common scenes) ===")
+rows_by_conf = intersect_rows(
+    {conf: collect(exp_dir, args.mode, conf, scenes=args.scenes, iterations=args.iterations) for conf in args.configs}
+)
+for conf, rows in rows_by_conf.items():
     s = summarize(rows)
     if s is None:
         print(f"{conf:<{width}} no results found")
@@ -72,9 +91,14 @@ for conf in args.configs:
         f"{m} {s[f'{m}_mean']:6.3f}/{s[f'{m}_median']:6.3f}" for m in METRICS
     ) + f"  coverage {s['rendered']}/{s['test_views']}")
 
-print("\n=== targeted NVS (Edge/Rest, mean/median over scenes) ===")
-for conf in args.configs:
-    rows = collect_targeted(exp_dir, args.mode, conf, scenes=args.scenes, iterations=args.iterations)
+print("\n=== targeted NVS (Edge/Rest, mean/median over common scenes) ===")
+rows_by_conf = intersect_rows(
+    {
+        conf: collect_targeted(exp_dir, args.mode, conf, scenes=args.scenes, iterations=args.iterations)
+        for conf in args.configs
+    }
+)
+for conf, rows in rows_by_conf.items():
     s = summarize_targeted(rows)
     if s is None:
         print(f"{conf:<{width}} no targeted results found")
