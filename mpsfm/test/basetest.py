@@ -203,11 +203,13 @@ class BaseTest:
                 self.eval_obj.compute()
                 self.eval_obj.summarize()
                 print(f"Saving results to {results_dir}...")
-                self.eval_obj.save_results(results_dir)
+                # provenance first: a result file never exists without it
+                colmap_build = getattr(pycolmap, "COLMAP_build", None)
+                pycolmap_version = getattr(pycolmap, "__version__", None)
                 provenance = {
                     "mpsfm_commit": os.environ.get("MPSFM_COMMIT"),
-                    "colmap_build": getattr(pycolmap, "COLMAP_build", None),
-                    "pycolmap_version": pycolmap.__version__,
+                    "colmap_build": None if colmap_build is None else str(colmap_build),
+                    "pycolmap_version": None if pycolmap_version is None else str(pycolmap_version),
                     "container": os.environ.get("SINGULARITY_CONTAINER"),
                     "command": " ".join(sys.argv),
                     "date": datetime.now().isoformat(timespec="seconds"),
@@ -215,6 +217,7 @@ class BaseTest:
                 }
                 with open(results_dir / "provenance.yaml", "w") as f:
                     yaml.safe_dump(provenance, f, sort_keys=False)
+                self.eval_obj.save_results(results_dir)
             except Exception as e:
                 if self.conf.terminate:
                     raise e
