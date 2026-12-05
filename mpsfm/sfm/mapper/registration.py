@@ -22,6 +22,7 @@ class MpsfmRegistration(BaseClass):
         "robust_triangles": 1,
         "resample_bunlde": False,  # exploration,
         "colmap_options": "<--->",
+        "depth_factor": "<--->",
         "verbose": 0,
     }
 
@@ -73,6 +74,7 @@ class MpsfmRegistration(BaseClass):
         if len(corr) == 0:
             pair2D3D["2d"] = np.zeros((0, 2))
             pair2D3D["3d"] = np.zeros((0, 3))
+            pair2D3D["3d_alt"] = np.zeros((0, 3))
             pair2D3D["lifted"] = np.zeros(0, dtype=bool)
             return
 
@@ -157,8 +159,14 @@ class MpsfmRegistration(BaseClass):
             triangpts2D = points2D[~lifted_mask][unique_indices]
             if self.conf.lifted_registration:
                 liftedpts2D, liftedpts3D = points2D[lifted_mask], points3D[lifted_mask]
+                # second depth mode: another candidate 3D point for the same match
+                alt3D = np.concatenate([pair2D3D[ref_id]["3d_alt"] for ref_id in stack_order])[lifted_mask]
+                has_alt = ~np.isnan(alt3D[:, 0])
+                liftedpts2D = np.concatenate([liftedpts2D, liftedpts2D[has_alt]])
+                liftedpts3D = np.concatenate([liftedpts3D, alt3D[has_alt]])
             else:
                 liftedpts2D, liftedpts3D = np.zeros((0, 2)), np.zeros((0, 3))
+                has_alt = np.zeros(0, dtype=bool)
             points2D = np.concatenate([triangpts2D, liftedpts2D])
             points3D = np.concatenate([triangpts3D, liftedpts3D])
 
@@ -180,7 +188,10 @@ class MpsfmRegistration(BaseClass):
             split_indices = np.cumsum(ref_match_sizes)[:-1]
             # mapping back masks to correspondences
             t_mask = inlier_mask[: len(triangpts3D)]
-            l_mask = inlier_mask[len(triangpts3D) :]
+            n_lifted = int(lifted_mask.sum())
+            l_mask = inlier_mask[len(triangpts3D) : len(triangpts3D) + n_lifted].copy()
+            # a match is an inlier if either of its depth modes is
+            l_mask[has_alt] |= inlier_mask[len(triangpts3D) + n_lifted :]
             remapped_inl_mask = np.ones(len(lifted_mask), dtype=bool)
             remapped_inl_mask[lifted_mask] = l_mask
             remapped_inl_mask[~lifted_mask] = t_mask[el_to_unique_index]
@@ -343,6 +354,7 @@ class MpsfmRegistration(BaseClass):
 
         pair2D3D["2d"] = np.array([image.points2D[pt].xy for pt in pts2d_ids_qry])
         pair2D3D["3d"] = np.ones((pts2d_ids_ref.shape[0], 3)) * -1
+        pair2D3D["3d_alt"] = np.full((pts2d_ids_ref.shape[0], 3), np.nan)
         if sum(use_3d) > 0:
             if self.conf.robust_triangles is not None and self.conf.lifted_registration:
                 risky_mask = self.mpsfm_rec.find_points3D_with_small_triangulation_angle(
@@ -355,11 +367,20 @@ class MpsfmRegistration(BaseClass):
         if self.conf.lifted_registration:
             if (~use_3d).sum() > 0:
                 pts2Dids_ref_lifted = pts2d_ids_ref[~use_3d]
+                xy_lifted = [self.mpsfm_rec.images[im_ref_id].points2D[pt].xy for pt in pts2Dids_ref_lifted]
                 pair2D3D["3d"][~use_3d] = self._lift_points_to_3d(
                     im_ref_id,
                     image_ref,
-                    [self.mpsfm_rec.images[im_ref_id].points2D[pt].xy for pt in pts2Dids_ref_lifted],
+                    xy_lifted,
                 )
+                if self.conf.depth_factor == "maxmix":
+                    d_alt = image_ref.depth.second_mode_at_kps(pts2Dids_ref_lifted)
+                    if d_alt is not None:
+                        has = ~np.isnan(d_alt)
+                        if has.any():
+                            pair2D3D["3d_alt"][np.flatnonzero(~use_3d)[has]] = self._lift_points_to_3d(
+                                im_ref_id, image_ref, np.array(xy_lifted)[has], d=d_alt[has]
+                            )
 
             pair2D3D["lifted"] = ~use_3d
             if len(point3D_ids) != (~pair2D3D["lifted"]).sum():
@@ -370,10 +391,10 @@ class MpsfmRegistration(BaseClass):
         pair2D3D["3dids"] = point3D_ids
         return used_matches, pair2D3D
 
-    def _lift_points_to_3d(self, im_ref_id, image_ref, liftref_2d):
+    def _lift_points_to_3d(self, im_ref_id, image_ref, liftref_2d, d=None):
         """Lift 2D points to 3D space using depth maps and camera transformations."""
         xy = np.array(liftref_2d)
-        d = self.mpsfm_rec.images[im_ref_id].depth.data_at_kps(xy)[:, None]
+        d = (self.mpsfm_rec.images[im_ref_id].depth.data_at_kps(xy) if d is None else d)[:, None]
         camera_ref = self.mpsfm_rec.rec.cameras[image_ref.camera_id]
         return image_ref.cam_from_world.inverse() * (
             np.concatenate([camera_ref.cam_from_img(xy), np.ones((xy.shape[0], 1))], -1) * d

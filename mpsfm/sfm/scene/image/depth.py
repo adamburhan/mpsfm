@@ -215,6 +215,16 @@ class Depth(BaseClass, PriorUtils):
             self.mixture["sigmas"][pt2D_ids],
         )
 
+    def second_mode_at_kps(self, pt2D_ids):
+        """Depth of the second mixture mode at the given keypoint ids, nan
+        where there is none. None if no mixture was set."""
+        if self.mixture is None:
+            return None
+        modes = self.mixture["modes"][pt2D_ids]
+        d = modes[:, 1].copy()
+        d[np.abs(np.log(modes[:, 1].clip(1e-6, None)) - np.log(modes[:, 0].clip(1e-6, None))) <= 1e-9] = np.nan
+        return d
+
     def reset(self):
         """Reset the depth class to its initial state."""
         self.data_prior /= self.scale

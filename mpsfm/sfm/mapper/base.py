@@ -96,6 +96,7 @@ class MpsfmMapper(BaseClass):
     def _propagate_conf(self):
         self.conf.reconstruction.colmap_options = self.conf.colmap_options
         self.conf.registration.colmap_options = self.conf.colmap_options
+        self.conf.registration.depth_factor = self.conf.ba.depth_factor
         self.conf.next_view.colmap_options = self.conf.colmap_options
         self.conf.triangulator.colmap_options = self.conf.colmap_options
 
