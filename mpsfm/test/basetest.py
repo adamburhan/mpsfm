@@ -60,7 +60,7 @@ class BaseTest:
 
     default_conf = {}
 
-    sfm_outputs_dir_template = "{exp_dir}/reconstruction/{testset_type}/{scene}/{testset_desc}/{conf}/r{repeat}"
+    sfm_outputs_dir_template = "{exp_dir}/reconstruction/{testset_type}/{scene}/{testset_desc}/{conf}_r{repeat}"
     cache_output_dir_template = "{h5_dir}/{scene}"
 
     dataset = None
