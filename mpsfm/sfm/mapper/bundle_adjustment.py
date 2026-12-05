@@ -175,6 +175,12 @@ class Optimizer(BaseClass):
                 # downstream consumer (params, magnitudes, degenerate-mixture
                 # sigmas) sees exactly fixed_sigma
                 variances = (fixed_sigma * depths.clip(1e-6, None)) ** 2
+            if mixture is not None:
+                # mode 0 is the measurement at the keypoint: same sigma as the
+                # unimodal factor; rows without a second mode are fully unimodal
+                sig_uni = (variances**0.5 / depths).clip(1e-6, None)
+                mixture[2][:, 0] = sig_uni
+                mixture[2][~multi, 1] = sig_uni[~multi]
             if gross_outliers and image.depth.activated:
                 whitened = np.abs(np.log(depths).clip(1e-6, None) - np.log(depth3d).clip(1e-6, None)) / variances**0.5
                 if mixture is not None:
