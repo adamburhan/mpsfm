@@ -1,0 +1,304 @@
+"""Per-observation depth analysis of a Replica experiment run with --diag.
+
+Usage (inside the container): python scripts/analyze_replica.py <experiment> --out <dir>
+
+For every run of the experiment it reads the saved sparse model, the last global-BA dump of each image
+and the true poses, and measures each observation against the track triangulated with the true poses.
+"""
+
+import argparse
+import csv
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+from table import parse_experiment  # noqa: E402  (scripts/ is on sys.path when run as a script)
+
+LOG_THRESH = 0.05  # log-depth distance that counts as a different surface
+REPROJ_GATE = 3.0  # px; the true-pose triangulation must explain the track
+PAIRS = [("unimodal", "maxmix"), ("unimodal_robust", "maxmix_robust")]
+PAIRS += [("gt_" + a, "gt_" + b) for a, b in PAIRS]
+
+
+# --- geometry, as in scripts/analyze_geometry_replica.py ---
+
+
+def umeyama(src, dst):
+    """Similarity (s, R, t) with dst ~= s * R @ src + t."""
+    mu_s, mu_d = src.mean(0), dst.mean(0)
+    cs, cd = src - mu_s, dst - mu_d
+    U, S, Vt = np.linalg.svd(cd.T @ cs / len(src))
+    D = np.diag([1.0, 1.0, np.sign(np.linalg.det(U) * np.linalg.det(Vt))])
+    s = np.trace(np.diag(S) @ D) / (cs**2).sum() * len(src)
+    R = U @ D @ Vt
+    return s, R, mu_d - s * R @ mu_s
+
+
+def triangulate(obs, projs):
+    """DLT over (xy, P) observations; returns (X, mean reprojection error in px)."""
+    A = []
+    for (x, y), P in zip(obs, projs):
+        A += [x * P[2] - P[0], y * P[2] - P[1]]
+    X = np.linalg.svd(np.asarray(A))[2][-1]
+    X = X[:3] / X[3]
+    errs = []
+    for (x, y), P in zip(obs, projs):
+        p = P @ np.append(X, 1.0)
+        if p[2] <= 0:
+            return X, np.inf
+        errs.append(np.hypot(p[0] / p[2] - x, p[1] / p[2] - y))
+    return X, float(np.mean(errs))
+
+
+# --- numeric core: pure functions of arrays ---
+
+
+def unit_factor(z_est, d3d_post):
+    """Dump-to-true depth factor of one image and its spread (q90/q10 - 1 of the ratio)."""
+    ratio = z_est / d3d_post
+    return float(np.median(ratio)), float(np.quantile(ratio, 0.9) / np.quantile(ratio, 0.1) - 1)
+
+
+def observation_flags(c, prior, z_trk, d3d_post, modes=None, sigmas=None, weights=None):
+    """Per-row flags; prior, modes and d3d_post in dump units, z_trk in true units, c = dump-to-true factor."""
+    out = {"misread": np.abs(np.log(c * prior) - np.log(z_trk)) > LOG_THRESH}
+    if modes is None:
+        return out
+    lm = np.log(modes.clip(1e-6, None))
+    out["two_modes"] = np.abs(lm[:, 1] - lm[:, 0]) > 1e-9
+    # LogScaledMaxMixDepthErrorCostFunction: argmin of whitened^2 + 2 log(sigma/w), first mode on ties
+    score = ((np.log(d3d_post)[:, None] - lm) / sigmas) ** 2 + 2 * np.log(sigmas / weights)
+    out["winner"] = np.argmin(score, axis=1)
+    dist = np.abs(lm + np.log(c) - np.log(z_trk)[:, None])
+    out["truth_in_modes"] = dist.min(axis=1) < LOG_THRESH
+    out["right_mode"] = np.argmin(dist, axis=1)
+    out["selected_right"] = out["winner"] == out["right_mode"]
+    return out
+
+
+def share(mask, among=None):
+    among = np.ones(len(mask), bool) if among is None else among
+    return f"{mask[among].mean():.4f}" if among.any() else ""
+
+
+def geometry_rows(head, obs):
+    """Rows of the geometry table for one run; head = [scene, mode, config, repeat]."""
+    err, misread = obs["err"], obs["misread"]
+    rows = []
+    for subset, m in [("all", np.ones(len(err), bool)), ("read_ok", ~misread), ("misread", misread)]:
+        e = err[m]
+        row = head + [subset, int(m.sum()), share(m), share(obs["in_ba"], m)]
+        if len(e):
+            row += [f"{np.median(e):.4f}", f"{e.mean():.4f}", f"{np.quantile(e, 0.9):.4f}", share(e > LOG_THRESH)]
+        else:
+            row += [""] * 4
+        if "two_modes" in obs:
+            two = obs["two_modes"] & m
+            clear = two & obs["truth_in_modes"]
+            row += [share(obs["two_modes"], m), share(obs["truth_in_modes"], two)]
+            row += [share(obs["selected_right"], clear), share(obs["right_mode"] == 1, clear)]
+        else:
+            row += [""] * 4
+        rows.append(row + [f"{obs['unit_spread_max']:.4f}"])
+    return rows
+
+
+def match(keys_a, keys_b):
+    """Indices (ia, ib) of rows with equal keys."""
+    index_a = {k: i for i, k in enumerate(keys_a)}
+    pairs = [(index_a[k], j) for j, k in enumerate(keys_b) if k in index_a]
+    return tuple(np.array([p[i] for p in pairs], dtype=int) for i in (0, 1))
+
+
+def paired_rows(head, a, b):
+    """Rows of the paired table; subsets from the unimodal run's misread flag."""
+    ia, ib = match(a["key"], b["key"])
+    delta = b["err"][ib] - a["err"][ia]
+    misread = a["misread"][ia]
+    rows = []
+    for subset, m in [("all", np.ones(len(ia), bool)), ("read_ok", ~misread), ("misread", misread)]:
+        d = delta[m]
+        stats = [share(d < 0), f"{np.median(d):+.4f}", f"{d.mean():+.4f}"] if len(d) else ["", "", ""]
+        rows.append(head + [subset, int(m.sum())] + stats)
+    return rows
+
+
+# --- reading runs ---
+
+
+def last_global_dumps(diag_dir):
+    """imid -> last dump whose ba_mode is global."""
+    out = {}
+    for f in sorted(diag_dir.glob("*_ba_*.npz")):
+        d = dict(np.load(f, allow_pickle=True))
+        if str(d["ba_mode"]) == "global":
+            out[int(f.stem.split("_ba_")[1])] = d  # sorted by sequence number, so the last one wins
+    return out
+
+
+def analyze_run(run_dir, set_id, set_imids, parser, dropped):
+    """Per-observation arrays of one run, or None if its model or dumps are missing."""
+    import pycolmap
+
+    sparse, dumps = run_dir / "sparse" / "0", last_global_dumps(run_dir / "diag")
+    if not sparse.exists() or not dumps:
+        return None
+    rec = pycolmap.Reconstruction(sparse)
+    reg = list(rec.reg_image_ids())
+    if len(reg) < 3:
+        return None
+    centers = [rec.images[i].cam_from_world.inverse().translation for i in reg]
+    s_al, R_al, t_al = umeyama(np.array(centers), np.array([parser.pose(i).inverse().translation for i in reg]))
+    K = parser.camera(reg[0]).calibration_matrix()
+    w2c = {i: parser.pose(i).matrix() for i in set_imids}
+    proj = {i: K @ w2c[i] for i in set_imids}
+    tracks = {}
+
+    cols = defaultdict(list)
+    spreads = []
+    for imid in reg:
+        if imid not in dumps:
+            continue
+        d = dumps[imid]
+        R, t = w2c[imid][:, :3], w2c[imid][:, 3]
+        keep, z_est, z_trk = [], [], []
+        for r, pid in enumerate(d["p3Ds"].astype(int)):
+            if pid not in rec.points3D:
+                dropped["not in model"] += 1
+                continue
+            z = (R @ (s_al * R_al @ rec.points3D[pid].xyz + t_al) + t)[2]
+            if z <= 0 or d["d3d_post"][r] <= 0:
+                dropped["non-positive depth"] += 1
+                continue
+            if pid not in tracks:
+                obs = [
+                    (rec.images[el.image_id].points2D[el.point2D_idx].xy, proj[el.image_id])
+                    for el in rec.points3D[pid].track.elements
+                    if el.image_id in proj
+                ]
+                tracks[pid] = triangulate(*zip(*obs)) if len(obs) >= 2 else (None, np.inf)
+            X, reproj = tracks[pid]
+            zt = (R @ X + t)[2] if reproj <= REPROJ_GATE else -1.0
+            keep.append(r)
+            z_est.append(z)
+            z_trk.append(zt)
+        if not keep:
+            continue
+        keep, z_est, z_trk = np.array(keep), np.array(z_est), np.array(z_trk)
+        c, spread = unit_factor(z_est, d["d3d_post"][keep])  # from every row in the model, before the gate
+        spreads.append(spread)
+        ok = z_trk > 0
+        dropped["track gate"] += int((~ok).sum())
+        keep, z_est, z_trk = keep[ok], z_est[ok], z_trk[ok]
+        mix = [d[k][keep] for k in ("modes", "mode_sigmas", "mode_weights")] if "modes" in d else [None] * 3
+        flags = observation_flags(c, d["obs_depths"][keep], z_trk, d["d3d_post"][keep], *mix)
+        for k, v in flags.items():
+            cols[k].append(v)
+        cols["err"].append(np.abs(np.log(z_est) - np.log(z_trk)))
+        cols["in_ba"].append(d["in_ba"][keep].astype(bool))
+        cols["key"] += [(set_id, imid, int(p)) for p in d["p2Ds"][keep]]
+    if not spreads:
+        return None
+    obs = {k: (v if k == "key" else np.concatenate(v)) for k, v in cols.items()}
+    obs["unit_spread_max"] = max(spreads)
+    return obs
+
+
+def concat(runs):
+    """Observations of several runs (or sets) as one; keys must be unique across them for pairing."""
+    out = {"unit_spread_max": max(r["unit_spread_max"] for r in runs)}
+    for k in runs[0]:
+        if k != "unit_spread_max":
+            out[k] = sum((r[k] for r in runs), []) if k == "key" else np.concatenate([r[k] for r in runs])
+    return out
+
+
+def write_csv(path, header, rows):
+    with open(path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(header)
+        writer.writerows(rows)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("experiment")
+    ap.add_argument("--out", type=Path, required=True)
+    args = ap.parse_args()
+
+    from mpsfm.data_proc.replica import ReplicaDataset, ReplicaParser
+
+    exp = parse_experiment(REPO / "experiments" / f"{args.experiment}.sh")
+    stems = [Path(c).stem for c in exp["CONFIGS"]]
+    runs, missing, dropped = {}, [], defaultdict(int)
+    for scene in exp["SCENES"]:
+        parser = ReplicaParser(scene)
+        for mode in exp["MODES"]:
+            path = ReplicaDataset.testsets / scene / f"{mode}.yaml"
+            testsets = yaml.safe_load(open(path)) if path.exists() else {}
+            for stem in stems:
+                for r in range(exp["REPEATS"]):
+                    per_set = []
+                    for set_id, imids in testsets.items():
+                        run_dir = ReplicaDataset.default_exp_dir / "reconstruction" / mode / scene / str(set_id)
+                        obs = analyze_run(run_dir / f"{stem}_r{r}", set_id, imids, parser, dropped)
+                        if obs is None:
+                            missing.append((scene, mode, set_id, stem, r))
+                        else:
+                            per_set.append(obs)
+                    if per_set:
+                        runs[(scene, mode, stem, r)] = concat(per_set)
+
+    geo_header = ["scene", "mode", "config", "repeat", "subset", "n", "share", "share_in_ba"]
+    geo_header += ["err_median", "err_mean", "err_p90", f"share_err_gt_{LOG_THRESH}"]
+    geo_header += ["share_two_modes", "share_truth_in_modes", "share_selected_right", "share_right_is_mode1"]
+    geo_header += ["unit_spread_max"]
+    geo = [row for key, obs in runs.items() for row in geometry_rows(list(key), obs)]
+    pair_header = ["scene", "mode", "repeat", "unimodal", "two_modes", "subset", "n", "share_improved"]
+    pair_header += ["delta_median", "delta_mean"]
+    paired = []
+    for (scene, mode, stem, r), a in runs.items():
+        for uni, two in PAIRS:
+            if stem == uni and (scene, mode, two, r) in runs:
+                paired += paired_rows([scene, mode, r, uni, two], a, runs[(scene, mode, two, r)])
+    args.out.mkdir(parents=True, exist_ok=True)
+    write_csv(args.out / f"{args.experiment}_geometry.csv", geo_header, geo)
+    write_csv(args.out / f"{args.experiment}_geometry_paired.csv", pair_header, paired)
+
+    print("config mode n misread_share err_median_read_ok err_median_misread (pooled over scenes and repeats)")
+    for stem in stems:
+        for mode in exp["MODES"]:
+            sel = [obs for (_, m, s, _), obs in runs.items() if s == stem and m == mode]
+            if not sel:
+                print(f"{stem} {mode} no runs")
+                continue
+            o = concat(sel)
+            med = [f"{np.median(o['err'][m]):.4f}" if m.any() else "" for m in (~o["misread"], o["misread"])]
+            print(f"{stem} {mode} {len(o['err'])} {o['misread'].mean():.4f} {med[0]} {med[1]}")
+    print("\nunimodal two_modes mode subset n share_improved delta_median delta_mean (pooled)")
+    for uni, two in PAIRS:
+        for mode in exp["MODES"]:
+            keys = [k for k in runs if k[2] == uni and k[1] == mode and (k[0], mode, two, k[3]) in runs]
+            if not keys:
+                continue
+            a = concat([runs[k] for k in keys])
+            b = concat([runs[(k[0], mode, two, k[3])] for k in keys])
+            # keys carry the set id only, so pool scene and repeat into the key before matching
+            a["key"] = [(k, *x) for k in keys for x in runs[k]["key"]]
+            b["key"] = [(k, *x) for k in keys for x in runs[(k[0], mode, two, k[3])]["key"]]
+            for row in paired_rows([uni, two, mode], a, b):
+                print(" ".join(str(v) for v in row))
+    print(f"\nmissing runs (no sparse model or no dumps): {len(missing)}")
+    for m in missing:
+        print("  ", *m)
+    print("dropped rows:", dict(dropped) or "none")
+
+
+if __name__ == "__main__":
+    main()
