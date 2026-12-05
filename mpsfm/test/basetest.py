@@ -19,6 +19,7 @@ class ArgsToConf:
         conf.verbose = args.verbose
         conf.overwrite = args.overwrite
         conf.save_sparse = getattr(args, "save_sparse", False)
+        conf.repeat = getattr(args, "repeat", 0)
         if return_args:
             return args, conf
         return conf
@@ -48,13 +49,14 @@ class BaseTest:
         "reconstruction": {},
         "scene": None,
         "save_sparse": False,
+        "repeat": 0,
     }
 
     args_to_conf = ArgsToConf
 
     default_conf = {}
 
-    sfm_outputs_dir_template = "{exp_dir}/reconstruction/{testset_type}/{scene}/{testset_desc}/{conf}"
+    sfm_outputs_dir_template = "{exp_dir}/reconstruction/{testset_type}/{scene}/{testset_desc}/{conf}/r{repeat}"
     cache_output_dir_template = "{h5_dir}/{scene}"
 
     dataset = None
@@ -214,6 +216,7 @@ class BaseTest:
                 scene=scene,
                 testset_desc=testset_desc,
                 conf=self.conf.name,
+                repeat=self.conf.repeat,
             )
         )
         reconstruction_info["cache_dir"] = Path(
