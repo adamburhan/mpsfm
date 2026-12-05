@@ -19,7 +19,7 @@ fi
 source "$repo/experiments/$name.sh"
 
 # results record the commit, so it must describe the code that runs
-dirty=$(git -C "$repo" status --porcelain --untracked-files=no --ignore-submodules=untracked)
+dirty=$(git -C "$repo" status --porcelain --ignore-submodules=untracked -- . ':!local')
 if [ -n "$dirty" ]; then
     echo "Refusing to launch with uncommitted changes:" >&2
     echo "$dirty" >&2
