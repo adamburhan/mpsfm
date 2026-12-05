@@ -202,7 +202,12 @@ class Optimizer(BaseClass):
                     "variances": variances.copy(),
                     "d3d_pre": depth3d.copy(),
                     "in_ba": mask.copy().astype(bool),
-                    "diag_mixture": image.depth.mixture_at_kps(p2Ds) if image.depth.mixture is not None else None,
+                    # the mixture the factor uses (overwritten sigmas), else the fitted one
+                    "diag_mixture": (
+                        mixture
+                        if mixture is not None
+                        else image.depth.mixture_at_kps(p2Ds) if image.depth.mixture is not None else None
+                    ),
                 }
 
             if np.sum(mask) == 0:
