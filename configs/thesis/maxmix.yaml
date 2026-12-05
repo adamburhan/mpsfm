@@ -1,4 +1,4 @@
-# Max-mixture depth factor, integration off, exhaustive pairs.
+# Max-mixture depth factor, no robust loss, no scale filter, integration off, exhaustive pairs.
 reconstruction:
   image:
     normals:
@@ -16,5 +16,7 @@ dataset:
   resize_max: null
 ba:
   depth_factor: maxmix
+  depth_loss_name: trivial
+  scale_filter: false
 integrate: false
 pairs_type: exhaustive

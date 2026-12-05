@@ -1,4 +1,4 @@
-# Unimodal depth factor, integration off, exhaustive pairs.
+# Unimodal depth factor, no robust loss, no scale filter, integration off, exhaustive pairs.
 reconstruction:
   image:
     normals:
@@ -8,5 +8,8 @@ extractors:
   normals: metric3dv2-nfc
 dataset:
   resize_max: null
+ba:
+  depth_loss_name: trivial
+  scale_filter: false
 integrate: false
 pairs_type: exhaustive

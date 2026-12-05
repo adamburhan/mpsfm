@@ -1,5 +1,5 @@
 # Null test: max-mixture with every second mode rejected. Must match
-# thesis/unimodal within run-to-run noise.
+# thesis/unimodal_robust within run-to-run noise.
 reconstruction:
   image:
     normals:
