@@ -25,6 +25,10 @@ export SINGULARITYENV_CUPY_CACHE_DIR=$SCRATCH/mpsfm/cupy_cache
 export SINGULARITYENV_MPLCONFIGDIR=/tmp/mpl
 
 run="singularity exec --nv --cleanenv --no-home -B $repo:/mpsfm -B $SCRATCH --pwd /mpsfm $SCRATCH/mpsfm/mpsfm_ab45bc79.sif"
+diag=""
+if [ "${DIAG:-0}" = 1 ]; then
+    diag=--diag
+fi
 
 echo "[$(date)] $name task $SLURM_ARRAY_TASK_ID: scene=$scene"
 for mode in "${MODES[@]}"; do
@@ -32,7 +36,7 @@ for mode in "${MODES[@]}"; do
         for ((r = 0; r < REPEATS; r++)); do
             export SINGULARITYENV_MPSFM_COMMIT=$(git -C "$repo" rev-parse HEAD)
             $run env HOME=/tmp python scripts/benchmark.py -d "$DATASET" -c "$conf" -m "$mode" -s "$scene" \
-                --repeat "$r" --save_sparse ||
+                --repeat "$r" --save_sparse $diag ||
                 echo "FAILED scene=$scene mode=$mode conf=$conf repeat=$r"
         done
     done

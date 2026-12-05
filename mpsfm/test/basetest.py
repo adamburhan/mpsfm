@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import traceback
 from datetime import datetime
@@ -23,6 +24,7 @@ class ArgsToConf:
         conf.overwrite = args.overwrite
         conf.save_sparse = getattr(args, "save_sparse", False)
         conf.repeat = getattr(args, "repeat", 0)
+        conf.diag = getattr(args, "diag", False)
         if return_args:
             return args, conf
         return conf
@@ -53,6 +55,7 @@ class BaseTest:
         "scene": None,
         "save_sparse": False,
         "repeat": 0,
+        "diag": False,
     }
 
     args_to_conf = ArgsToConf
@@ -181,6 +184,11 @@ class BaseTest:
                 if not self.conf.overwrite and self.experiment_exists(results_dir):
                     print(f"Skipping {init_info['scene']} as results already exist")
                     continue
+                if self.conf.diag:
+                    # BA dumps owned by this run: a recomputed run never mixes with stale dumps
+                    diag_dir = init_info["sfm_outputs_dir"] / "diag"
+                    shutil.rmtree(diag_dir, ignore_errors=True)
+                    os.environ["MPSFM_DIAG_DIR"] = str(diag_dir)
 
                 ReconstructionManager.freeze_conf = False
                 self.reconstruction_manager = ReconstructionManager(self.conf, models=models)
