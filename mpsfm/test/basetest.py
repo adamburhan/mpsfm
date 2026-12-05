@@ -4,7 +4,6 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-import pycolmap
 import yaml
 from omegaconf import OmegaConf
 
@@ -204,6 +203,9 @@ class BaseTest:
                 self.eval_obj.summarize()
                 print(f"Saving results to {results_dir}...")
                 # provenance first: a result file never exists without it
+                # imported here: a top-level import loads pycolmap before numpy, and matplotlib's ft2font then aborts
+                import pycolmap
+
                 colmap_build = getattr(pycolmap, "COLMAP_build", None)
                 pycolmap_version = getattr(pycolmap, "__version__", None)
                 provenance = {
