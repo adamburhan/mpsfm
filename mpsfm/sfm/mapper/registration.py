@@ -179,19 +179,22 @@ class MpsfmRegistration(BaseClass):
                 print("\nAP estim No inliers found")
                 return False
 
-            if AP_info["num_inliers"] < ap_min_num_inliers and not force_registration:
-                print(f"\nAP estim Not enough inliers: {ap_min_num_inliers}")
-                return False
-
             inlier_mask = AP_info["inlier_mask"]
-            ref_match_sizes = [len(pair2D3D[im_ref_id]["2d"]) for im_ref_id in stack_order]
-            split_indices = np.cumsum(ref_match_sizes)[:-1]
             # mapping back masks to correspondences
             t_mask = inlier_mask[: len(triangpts3D)]
             n_lifted = int(lifted_mask.sum())
             l_mask = inlier_mask[len(triangpts3D) : len(triangpts3D) + n_lifted].copy()
             # a match is an inlier if either of its depth modes is
             l_mask[has_alt] |= inlier_mask[len(triangpts3D) + n_lifted :]
+
+            # count matches, not candidates: both modes of one match count once
+            num_inliers = int(t_mask.sum() + l_mask.sum())
+            if num_inliers < ap_min_num_inliers and not force_registration:
+                print(f"\nAP estim Not enough inliers: {ap_min_num_inliers}")
+                return False
+
+            ref_match_sizes = [len(pair2D3D[im_ref_id]["2d"]) for im_ref_id in stack_order]
+            split_indices = np.cumsum(ref_match_sizes)[:-1]
             remapped_inl_mask = np.ones(len(lifted_mask), dtype=bool)
             remapped_inl_mask[lifted_mask] = l_mask
             remapped_inl_mask[~lifted_mask] = t_mask[el_to_unique_index]
