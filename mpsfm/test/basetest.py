@@ -1,6 +1,10 @@
+import os
+import sys
 import traceback
+from datetime import datetime
 from pathlib import Path
 
+import pycolmap
 import yaml
 from omegaconf import OmegaConf
 
@@ -200,6 +204,17 @@ class BaseTest:
                 self.eval_obj.summarize()
                 print(f"Saving results to {results_dir}...")
                 self.eval_obj.save_results(results_dir)
+                provenance = {
+                    "mpsfm_commit": os.environ.get("MPSFM_COMMIT"),
+                    "colmap_build": getattr(pycolmap, "COLMAP_build", None),
+                    "pycolmap_version": pycolmap.__version__,
+                    "container": os.environ.get("SINGULARITY_CONTAINER"),
+                    "command": " ".join(sys.argv),
+                    "date": datetime.now().isoformat(timespec="seconds"),
+                    "config": OmegaConf.to_container(self.conf, resolve=True),
+                }
+                with open(results_dir / "provenance.yaml", "w") as f:
+                    yaml.safe_dump(provenance, f, sort_keys=False)
             except Exception as e:
                 if self.conf.terminate:
                     raise e
