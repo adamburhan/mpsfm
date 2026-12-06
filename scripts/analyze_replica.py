@@ -24,6 +24,7 @@ LOG_THRESH = 0.05  # log-depth distance that counts as a different surface
 REPROJ_GATE = 3.0  # px; the true-pose triangulation must explain the track
 SURF_RADIUS = 3  # px; the true depth map must show the reference surface this close to the keypoint
 PAIRS = [("unimodal", "maxmix"), ("unimodal_robust", "maxmix_robust")]
+PAIRS += [("masked", "maxmix"), ("masked_robust", "maxmix_robust")]
 PAIRS += [("gt_" + a, "gt_" + b) for a, b in PAIRS]
 
 
@@ -73,13 +74,15 @@ def observation_flags(c, prior, z_trk, d3d_post, modes=None, sigmas=None, weight
         return out
     lm = np.log(modes.clip(1e-6, None))
     out["two_modes"] = np.abs(lm[:, 1] - lm[:, 0]) > 1e-9
-    # LogScaledMaxMixDepthErrorCostFunction: argmin of whitened^2 + 2 log(sigma/w), first mode on ties
-    score = ((np.log(d3d_post)[:, None] - lm) / sigmas) ** 2 + 2 * np.log(sigmas / weights)
-    out["winner"] = np.argmin(score, axis=1)
+    if sigmas is not None:
+        # LogScaledMaxMixDepthErrorCostFunction: argmin of whitened^2 + 2 log(sigma/w), first mode on ties
+        score = ((np.log(d3d_post)[:, None] - lm) / sigmas) ** 2 + 2 * np.log(sigmas / weights)
+        out["winner"] = np.argmin(score, axis=1)
     dist = np.abs(lm + np.log(np.reshape(c, (-1, 1))) - np.log(z_trk)[:, None])
     out["truth_in_modes"] = dist.min(axis=1) < LOG_THRESH
     out["right_mode"] = np.argmin(dist, axis=1)
-    out["selected_right"] = out["winner"] == out["right_mode"]
+    if sigmas is not None:
+        out["selected_right"] = out["winner"] == out["right_mode"]
     return out
 
 
@@ -103,7 +106,8 @@ def geometry_rows(head, obs):
             two = obs["two_modes"] & m
             clear = two & obs["truth_in_modes"]
             row += [share(obs["two_modes"], m), share(obs["truth_in_modes"], two)]
-            row += [share(obs["selected_right"], clear), share(obs["right_mode"] == 1, clear)]
+            selected = share(obs["selected_right"], clear) if "selected_right" in obs else ""
+            row += [selected, share(obs["right_mode"] == 1, clear)]
         else:
             row += [""] * 4
         rows.append(row + [f"{obs['unit_spread_max']:.4f}"])
@@ -198,6 +202,8 @@ def analyze_run(run_dir, set_id, set_imids, parser, dropped):
         dropped["track gate"] += int((~ok).sum())
         keep, z_est, z_trk = keep[ok], z_est[ok], z_trk[ok]
         mix = [d[k][keep] for k in ("modes", "mode_sigmas", "mode_weights")] if "modes" in d else [None] * 3
+        if str(d["depth_factor"]) != "maxmix":
+            mix[1:] = [None, None]  # no mode selection in the factor: the modes are only a flag
         flags = observation_flags(c, d["obs_depths"][keep], z_trk, d["d3d_post"][keep], *mix)
         for k, v in flags.items():
             cols[k].append(v)
@@ -211,9 +217,9 @@ def analyze_run(run_dir, set_id, set_imids, parser, dropped):
         cols["unit"].append(np.full(len(keep), c))
         cols["d3d_post"].append(d["d3d_post"][keep])
         cols["pix"].append(np.floor(d["kps"][keep]).astype(int))
-        if "modes" in d:
-            for k in ("modes", "mode_sigmas", "mode_weights"):
-                cols[k].append(d[k][keep])
+        for k, v in zip(("modes", "mode_sigmas", "mode_weights"), mix):
+            if v is not None:
+                cols[k].append(v)
     if not spreads:
         return None
     obs = {k: (v if k == "key" else np.concatenate(v)) for k, v in cols.items()}
@@ -260,7 +266,7 @@ def relabel(obs, valid, z_ref, misread):
     idx = np.array([i for i, k in enumerate(obs["key"]) if k in valid], dtype=int)
     keys = [obs["key"][i] for i in idx]
     zr = np.array([z_ref[k] for k in keys])
-    mix = [obs[k][idx] for k in ("modes", "mode_sigmas", "mode_weights")] if "modes" in obs else [None] * 3
+    mix = [obs[k][idx] if k in obs else None for k in ("modes", "mode_sigmas", "mode_weights")]
     out = observation_flags(obs["unit"][idx], obs["prior"][idx], zr, obs["d3d_post"][idx], *mix)
     out["misread"] = np.array([misread[k] for k in keys], dtype=bool)
     out["err"] = np.abs(np.log(obs["z_est"][idx]) - np.log(zr))
