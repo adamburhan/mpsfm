@@ -201,6 +201,8 @@ def analyze_run(run_dir, set_id, set_imids, parser, dropped):
         for k, v in flags.items():
             cols[k].append(v)
         cols["err"].append(np.abs(np.log(z_est) - np.log(z_trk)))
+        cols["z_est"].append(z_est)
+        cols["z_trk"].append(z_trk)
         cols["in_ba"].append(d["in_ba"][keep].astype(bool))
         cols["key"] += [(set_id, imid, int(p)) for p in d["p2Ds"][keep]]
     if not spreads:
