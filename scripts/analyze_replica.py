@@ -22,6 +22,7 @@ from table import parse_experiment  # noqa: E402  (scripts/ is on sys.path when 
 
 LOG_THRESH = 0.05  # log-depth distance that counts as a different surface
 REPROJ_GATE = 3.0  # px; the true-pose triangulation must explain the track
+SURF_RADIUS = 3  # px; the true depth map must show the reference surface this close to the keypoint
 PAIRS = [("unimodal", "maxmix"), ("unimodal_robust", "maxmix_robust")]
 PAIRS += [("gt_" + a, "gt_" + b) for a, b in PAIRS]
 
@@ -75,7 +76,7 @@ def observation_flags(c, prior, z_trk, d3d_post, modes=None, sigmas=None, weight
     # LogScaledMaxMixDepthErrorCostFunction: argmin of whitened^2 + 2 log(sigma/w), first mode on ties
     score = ((np.log(d3d_post)[:, None] - lm) / sigmas) ** 2 + 2 * np.log(sigmas / weights)
     out["winner"] = np.argmin(score, axis=1)
-    dist = np.abs(lm + np.log(c) - np.log(z_trk)[:, None])
+    dist = np.abs(lm + np.log(np.reshape(c, (-1, 1))) - np.log(z_trk)[:, None])
     out["truth_in_modes"] = dist.min(axis=1) < LOG_THRESH
     out["right_mode"] = np.argmin(dist, axis=1)
     out["selected_right"] = out["winner"] == out["right_mode"]
@@ -205,11 +206,93 @@ def analyze_run(run_dir, set_id, set_imids, parser, dropped):
         cols["z_trk"].append(z_trk)
         cols["in_ba"].append(d["in_ba"][keep].astype(bool))
         cols["key"] += [(set_id, imid, int(p)) for p in d["p2Ds"][keep]]
+        # inputs of the shared labels; kps are COLMAP coordinates (hloc + 0.5), so floor is the pixel containing them
+        cols["prior"].append(d["obs_depths"][keep])
+        cols["unit"].append(np.full(len(keep), c))
+        cols["d3d_post"].append(d["d3d_post"][keep])
+        cols["pix"].append(np.floor(d["kps"][keep]).astype(int))
+        if "modes" in d:
+            for k in ("modes", "mode_sigmas", "mode_weights"):
+                cols[k].append(d[k][keep])
     if not spreads:
         return None
     obs = {k: (v if k == "key" else np.concatenate(v)) for k, v in cols.items()}
     obs["unit_spread_max"] = max(spreads)
     return obs
+
+
+def reference(runs):
+    """key -> (median track depth over the runs, whether every run agrees with it)."""
+    z = defaultdict(list)
+    for o in runs:
+        for k, v in zip(o["key"], o["z_trk"]):
+            z[k].append(v)
+    out = {}
+    for k, v in z.items():
+        ref = float(np.median(v))
+        out[k] = (ref, bool(np.all(np.abs(np.log(v) - np.log(ref)) < LOG_THRESH)))
+    return out
+
+
+def surface_ok(gt, pix, z_ref):
+    """Per keypoint: a valid true-depth pixel within SURF_RADIUS of its pixel lies on the reference depth."""
+    h, w = gt.shape
+    dv, du = np.mgrid[-SURF_RADIUS : SURF_RADIUS + 1, -SURF_RADIUS : SURF_RADIUS + 1]
+    disk = dv**2 + du**2 <= SURF_RADIUS**2
+    vv, uu = pix[:, 1, None] + dv[disk], pix[:, 0, None] + du[disk]
+    inb = (vv >= 0) & (vv < h) & (uu >= 0) & (uu < w)
+    d = gt[vv.clip(0, h - 1), uu.clip(0, w - 1)]
+    near = np.abs(np.log(np.where(d > 0, d, 1.0)) - np.log(z_ref)[:, None]) < LOG_THRESH
+    return (inb & (d > 0) & near).any(axis=1)
+
+
+def read_misread(runs, z_ref):
+    """key -> misread from the median read depth (true units) over runs that share a depth prior."""
+    r = defaultdict(list)
+    for o in runs:
+        for k, v in zip(o["key"], o["unit"] * o["prior"]):
+            r[k].append(v)
+    return {k: bool(abs(np.log(np.median(v)) - np.log(z_ref[k])) > LOG_THRESH) for k, v in r.items()}
+
+
+def relabel(obs, valid, z_ref, misread):
+    """A run's observations on valid keys, scored against the shared reference and read labels."""
+    idx = np.array([i for i, k in enumerate(obs["key"]) if k in valid], dtype=int)
+    keys = [obs["key"][i] for i in idx]
+    zr = np.array([z_ref[k] for k in keys])
+    mix = [obs[k][idx] for k in ("modes", "mode_sigmas", "mode_weights")] if "modes" in obs else [None] * 3
+    out = observation_flags(obs["unit"][idx], obs["prior"][idx], zr, obs["d3d_post"][idx], *mix)
+    out["misread"] = np.array([misread[k] for k in keys], dtype=bool)
+    out["err"] = np.abs(np.log(obs["z_est"][idx]) - np.log(zr))
+    out.update(key=keys, in_ba=obs["in_ba"][idx], unit_spread_max=obs["unit_spread_max"])
+    return out
+
+
+def shared_labels(sm, prior, gt_depth):
+    """Relabelled runs of one (scene, mode) and its label-table counts; sm: (stem, repeat) -> observations."""
+    ref = reference(sm.values())
+    z_ref = {k: v[0] for k, v in ref.items()}
+    pix = {}
+    for o in sm.values():
+        pix.update(zip(o["key"], map(tuple, o["pix"])))
+    surface = {}
+    for imid in sorted({k[1] for k in ref}):
+        ks = [k for k in ref if k[1] == imid]
+        ok = surface_ok(gt_depth(imid), np.array([pix[k] for k in ks]), np.array([z_ref[k] for k in ks]))
+        surface.update(zip(ks, ok))
+    valid = {k for k, (_, agree) in ref.items() if agree and surface[k]}
+    counts = {"n_keys": len(ref), "n_valid": len(valid)}
+    counts["dropped_disagree"] = sum(1 for k, (_, agree) in ref.items() if not agree and surface[k])
+    counts["dropped_no_surface"] = sum(1 for k in ref if not surface[k])
+    shares, out = {}, {}
+    for group in dict.fromkeys(prior[s] for s, _ in sm):
+        misread = read_misread([o for (s, _), o in sm.items() if prior[s] == group], z_ref)
+        vk = [k for k in valid if k in misread]
+        shares[group] = np.mean([misread[k] for k in vk]) if vk else None
+        for (s, r), o in sm.items():
+            if prior[s] == group:
+                out[(s, r)] = relabel(o, valid, z_ref, misread)
+    return out, counts, shares
 
 
 def concat(runs):
@@ -238,9 +321,9 @@ def main():
 
     exp = parse_experiment(REPO / "experiments" / f"{args.experiment}.sh")
     stems = [Path(c).stem for c in exp["CONFIGS"]]
-    runs, missing, dropped = {}, [], defaultdict(int)
+    runs, missing, dropped, parsers = {}, [], defaultdict(int), {}
     for scene in exp["SCENES"]:
-        parser = ReplicaParser(scene)
+        parser = parsers[scene] = ReplicaParser(scene)
         for mode in exp["MODES"]:
             path = ReplicaDataset.testsets / scene / f"{mode}.yaml"
             testsets = yaml.safe_load(open(path)) if path.exists() else {}
@@ -257,6 +340,25 @@ def main():
                     if per_set:
                         runs[(scene, mode, stem, r)] = concat(per_set)
 
+    # one reference and read label per keypoint, shared by the runs of a (scene, mode)
+    prior = {}
+    for conf, stem in zip(exp["CONFIGS"], stems):
+        prior[stem] = (yaml.safe_load(open(REPO / "configs" / f"{conf}.yaml")).get("extractors") or {}).get("depth")
+        if prior[stem] is None:
+            sys.exit(f"configs/{conf}.yaml does not set extractors.depth")
+    groups = list(dict.fromkeys(prior.values()))
+    shared, labels = {}, []
+    for scene in exp["SCENES"]:
+        for mode in exp["MODES"]:
+            sm = {(s, r): o for (sc, m, s, r), o in runs.items() if sc == scene and m == mode}
+            if not sm:
+                continue
+            relabelled, counts, shares = shared_labels(sm, prior, parsers[scene].gt_depth)
+            shared.update({(scene, mode, s, r): o for (s, r), o in relabelled.items()})
+            fmt = [f"{shares[g]:.4f}" if shares.get(g) is not None else "" for g in groups]
+            labels.append([scene, mode] + list(counts.values()) + fmt)
+    runs = shared
+
     geo_header = ["scene", "mode", "config", "repeat", "subset", "n", "share", "share_in_ba"]
     geo_header += ["err_median", "err_mean", "err_p90", f"share_err_gt_{LOG_THRESH}"]
     geo_header += ["share_two_modes", "share_truth_in_modes", "share_selected_right", "share_right_is_mode1"]
@@ -272,6 +374,9 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     write_csv(args.out / f"{args.experiment}_geometry.csv", geo_header, geo)
     write_csv(args.out / f"{args.experiment}_geometry_paired.csv", pair_header, paired)
+    label_header = ["scene", "mode", "n_keys", "n_valid", "dropped_disagree", "dropped_no_surface"]
+    label_header += [f"misread_share_{g}" for g in groups]
+    write_csv(args.out / f"{args.experiment}_labels.csv", label_header, labels)
 
     print("config mode n misread_share err_median_read_ok err_median_misread (pooled over scenes and repeats)")
     for stem in stems:
@@ -296,6 +401,9 @@ def main():
             b["key"] = [(k, *x) for k in keys for x in runs[(k[0], mode, two, k[3])]["key"]]
             for row in paired_rows([uni, two, mode], a, b):
                 print(" ".join(str(v) for v in row))
+    print("\n" + " ".join(label_header))
+    for row in labels:
+        print(" ".join(str(v) for v in row))
     print(f"\nmissing runs (no sparse model or no dumps): {len(missing)}")
     for m in missing:
         print("  ", *m)
