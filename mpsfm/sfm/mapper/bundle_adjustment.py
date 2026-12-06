@@ -20,7 +20,7 @@ class Optimizer(BaseClass):
     """Optimizer class for Bundle Adjustment."""
 
     default_conf = {
-        "depth_factor": "unimodal",  # [unimodal, maxmix]
+        "depth_factor": "unimodal",  # [unimodal, maxmix, masked]
         "depth_loss_name": "cauchy",
         "ref3d_loss_name": "trivial",
         "reproj_loss_name": "SOFT_L1",
@@ -46,7 +46,8 @@ class Optimizer(BaseClass):
     }
 
     def _init(self, mpsfm_rec, correspondences):
-        assert self.conf.depth_factor in ["unimodal", "maxmix"], f"Invalid depth_factor {self.conf.depth_factor}"
+        factors = ["unimodal", "maxmix", "masked"]
+        assert self.conf.depth_factor in factors, f"Invalid depth_factor {self.conf.depth_factor}"
         assert not self.conf.null_component or self.conf.depth_factor == "maxmix", "null_component requires maxmix"
         self.mpsfm_rec = mpsfm_rec
         self.correspondences = correspondences
@@ -188,6 +189,9 @@ class Optimizer(BaseClass):
                     whitened_modes = (np.abs(log_div_modes) / mixture[2].clip(1e-6, None)).min(axis=1)
                     whitened = np.where(multi, np.minimum(whitened, whitened_modes), whitened)
                 mask *= whitened < 3
+            if self.conf.depth_factor == "masked" and image.depth.mixture is not None:
+                # unimodal, but keypoints max-mixture treats as two-mode get no depth factor
+                mask *= np.isnan(image.depth.second_mode_at_kps(p2Ds))
 
             if diag.enabled():
                 # pre-mask snapshot of everything BA sees; finalized post-solve below

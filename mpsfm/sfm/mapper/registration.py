@@ -159,14 +159,20 @@ class MpsfmRegistration(BaseClass):
             triangpts2D = points2D[~lifted_mask][unique_indices]
             if self.conf.lifted_registration:
                 liftedpts2D, liftedpts3D = points2D[lifted_mask], points3D[lifted_mask]
+                # masked: matches without a lifted point stay out of PnP and count as outliers
+                lift_ok = np.ones(len(liftedpts3D), dtype=bool)
+                if self.conf.depth_factor == "masked":
+                    lift_ok = ~np.isnan(liftedpts3D[:, 0])
+                liftedpts2D, liftedpts3D = liftedpts2D[lift_ok], liftedpts3D[lift_ok]
                 # second depth mode: another candidate 3D point for the same match
-                alt3D = np.concatenate([pair2D3D[ref_id]["3d_alt"] for ref_id in stack_order])[lifted_mask]
+                alt3D = np.concatenate([pair2D3D[ref_id]["3d_alt"] for ref_id in stack_order])[lifted_mask][lift_ok]
                 has_alt = ~np.isnan(alt3D[:, 0])
                 liftedpts2D = np.concatenate([liftedpts2D, liftedpts2D[has_alt]])
                 liftedpts3D = np.concatenate([liftedpts3D, alt3D[has_alt]])
             else:
                 liftedpts2D, liftedpts3D = np.zeros((0, 2)), np.zeros((0, 3))
                 has_alt = np.zeros(0, dtype=bool)
+                lift_ok = np.zeros(0, dtype=bool)
             points2D = np.concatenate([triangpts2D, liftedpts2D])
             points3D = np.concatenate([triangpts3D, liftedpts3D])
 
@@ -182,10 +188,12 @@ class MpsfmRegistration(BaseClass):
             inlier_mask = AP_info["inlier_mask"]
             # mapping back masks to correspondences
             t_mask = inlier_mask[: len(triangpts3D)]
-            n_lifted = int(lifted_mask.sum())
-            l_mask = inlier_mask[len(triangpts3D) : len(triangpts3D) + n_lifted].copy()
+            n_lifted = int(lift_ok.sum())
+            l_mask_ok = inlier_mask[len(triangpts3D) : len(triangpts3D) + n_lifted].copy()
             # a match is an inlier if either of its depth modes is
-            l_mask[has_alt] |= inlier_mask[len(triangpts3D) + n_lifted :]
+            l_mask_ok[has_alt] |= inlier_mask[len(triangpts3D) + n_lifted :]
+            l_mask = np.zeros(len(lift_ok), dtype=bool)
+            l_mask[lift_ok] = l_mask_ok
 
             # count matches, not candidates: both modes of one match count once
             num_inliers = int(t_mask.sum() + l_mask.sum())
@@ -384,6 +392,11 @@ class MpsfmRegistration(BaseClass):
                             pair2D3D["3d_alt"][np.flatnonzero(~use_3d)[has]] = self._lift_points_to_3d(
                                 im_ref_id, image_ref, np.array(xy_lifted)[has], d=d_alt[has]
                             )
+                if self.conf.depth_factor == "masked":
+                    # keypoints max-mixture treats as two-mode are not lifted
+                    d_alt = image_ref.depth.second_mode_at_kps(pts2Dids_ref_lifted)
+                    if d_alt is not None:
+                        pair2D3D["3d"][np.flatnonzero(~use_3d)[~np.isnan(d_alt)]] = np.nan
 
             pair2D3D["lifted"] = ~use_3d
             if len(point3D_ids) != (~pair2D3D["lifted"]).sum():
