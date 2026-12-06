@@ -168,7 +168,7 @@ def analyze_run(run_dir, set_id, set_imids, parser, dropped):
         d = dumps[imid]
         R, t = w2c[imid][:, :3], w2c[imid][:, 3]
         keep, z_est, z_trk = [], [], []
-        for r, pid in enumerate(d["p3Ds"].astype(int)):
+        for r, pid in enumerate(d["p3Ds"].astype(int).tolist()):
             if pid not in rec.points3D:
                 dropped["not in model"] += 1
                 continue
