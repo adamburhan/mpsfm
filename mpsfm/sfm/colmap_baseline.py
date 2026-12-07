@@ -50,7 +50,7 @@ def colmap_reconstruct(conf, references, cache_dir, sfm_outputs_dir, scene_parse
     pycolmap.import_images(str(db_path), str(scene_parser.rgb_dir), camera_mode, image_names=references)
     gt_ids = {im.name: imid for imid, im in scene_parser.rec.images.items()}
     db = open_database(db_path)
-    db_ids = {}
+    db_ids, cams, kps = {}, {}, {}
     for image in db.read_all_images():
         db_ids[image.name] = image.image_id
         # same calibration as the pipeline arms, used as known (calibrated two-view geometry)
@@ -58,13 +58,17 @@ def colmap_reconstruct(conf, references, cache_dir, sfm_outputs_dir, scene_parse
         camera.camera_id = image.camera_id
         camera.has_prior_focal_length = True
         db.update_camera(camera)
-        kps = get_keypoints(extractor.match_dirs["sfeats"], image.name) + 0.5  # COLMAP origin, as the pipeline
-        db.write_keypoints(image.image_id, kps.astype(np.float32))
+        cams[image.name] = camera
+        kps[image.name] = (get_keypoints(extractor.match_dirs["sfeats"], image.name) + 0.5).astype(np.float32)
+        db.write_keypoints(image.image_id, kps[image.name])  # COLMAP origin, as the pipeline
     for name0, name1 in read_unique_pairs(extractor.sfm_pairs_path):
         matches, _ = get_matches(extractor.match_dirs["smatches"], name0, name1)
-        db.write_matches(db_ids[name0], db_ids[name1], matches.astype(np.uint32))
+        matches = matches.astype(np.uint32)
+        db.write_matches(db_ids[name0], db_ids[name1], matches)
+        # verified here, one pair at a time: the multi-threaded verify_matches of this build aborts at random
+        tvg = pycolmap.estimate_calibrated_two_view_geometry(cams[name0], kps[name0], cams[name1], kps[name1], matches)
+        db.write_two_view_geometry(db_ids[name0], db_ids[name1], tvg)
     db.close()
-    pycolmap.verify_matches(str(db_path), str(extractor.sfm_pairs_path))
 
     options = pycolmap.IncrementalPipelineOptions()
     options.min_model_size = 2  # test sets can be a handful of images
