@@ -2,5 +2,6 @@
 DATASET=eth3d
 SCENES=(pipes)
 MODES=(minimal all)
-CONFIGS=(thesis/unimodal thesis/unimodal_robust thesis/maxmix thesis/maxmix_robust)
+CONFIGS=(thesis/colmap thesis/unimodal thesis/unimodal_robust thesis/masked thesis/masked_robust
+    thesis/maxmix thesis/maxmix_robust)
 REPEATS=1

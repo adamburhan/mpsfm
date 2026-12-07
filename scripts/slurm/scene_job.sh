@@ -3,7 +3,7 @@
 #SBATCH --gres=gpu:l40s:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
-#SBATCH --time=12:00:00
+#SBATCH --time=24:00:00
 
 # One array task = one scene: every mode, config and repeat in sequence, so
 # the per-scene feature/depth cache is never shared between tasks.

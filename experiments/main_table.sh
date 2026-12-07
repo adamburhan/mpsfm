@@ -27,5 +27,6 @@ SCENES=(
     terrains
 )
 MODES=(minimal leq5 leq10 leq30 all)
-CONFIGS=(thesis/unimodal thesis/unimodal_robust thesis/maxmix thesis/maxmix_robust)
+CONFIGS=(thesis/colmap thesis/unimodal thesis/unimodal_robust thesis/masked thesis/masked_robust
+    thesis/maxmix thesis/maxmix_robust)
 REPEATS=3
