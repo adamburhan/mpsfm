@@ -25,6 +25,7 @@ REPROJ_GATE = 3.0  # px; the true-pose triangulation must explain the track
 SURF_RADIUS = 3  # px; the true depth map must show the reference surface this close to the keypoint
 PAIRS = [("unimodal", "maxmix"), ("unimodal_robust", "maxmix_robust")]
 PAIRS += [("masked", "maxmix"), ("masked_robust", "maxmix_robust")]
+PAIRS += [("unimodal", "unimodal_cauchy"), ("unimodal", "unimodal_filter")]
 PAIRS += [("gt_" + a, "gt_" + b) for a, b in PAIRS]
 
 
