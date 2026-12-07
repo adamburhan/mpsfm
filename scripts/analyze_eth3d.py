@@ -3,10 +3,12 @@
 Usage (inside the container, CPU): python scripts/analyze_eth3d.py main_table --out <dir> [--scenes ...] [--modes ...]
 
 Same definitions as scripts/analyze_replica.py, from the saved sparse models (ETH3D runs have no BA dumps):
-z_est is a point's depth in the true camera after aligning the model, z_trk the depth of its track triangulated with
-the true poses, z_ref the median z_trk over all runs of a (scene, mode). The read, the second-mode flag and the modes
-are recomputed from the cached monocular prior with the pipeline's own mapper (config thesis/maxmix).
-Finished scenes are cached in <out>/cache/<scene>.pkl.
+z_trk is the depth of a point's track triangulated with the true poses, z_ref the median z_trk over all runs of a
+(scene, mode). z_est is the point's depth in its estimated camera times one scale per run (median z_ref / depth over
+the run's valid keypoints): unlike the Replica script, no alignment to the true camera centres, which is
+ill-conditioned on these small sets. The read, the second-mode flag and the modes are recomputed from the cached
+monocular prior with the pipeline's own mapper (config thesis/maxmix).
+Finished scenes are cached in <out>/cache/<scene>.v<CACHE_VERSION>.pkl.
 """
 
 import argparse
@@ -21,7 +23,7 @@ import yaml
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from analyze_replica import LOG_THRESH, REPROJ_GATE, SURF_RADIUS, reference, share, triangulate, umeyama  # noqa: E402
+from analyze_replica import LOG_THRESH, REPROJ_GATE, SURF_RADIUS, match, reference, share, triangulate  # noqa: E402
 from analyze_replica import write_csv  # noqa: E402
 from table import parse_experiment, read_yaml  # noqa: E402
 
@@ -33,11 +35,12 @@ THRESHOLDS = [1, 5, 20]
 PAIRS = [("unimodal", "maxmix"), ("unimodal", "masked"), ("unimodal_robust", "maxmix_robust")]
 PAIRS += [("unimodal_robust", "masked_robust")]
 N_BOOT = 2000
-LABELS = ("misread", "flagged", "truth_in", "edge")
+LABELS = ("misread", "flagged", "truth_in", "edge", "confirmed")
+CACHE_VERSION = 2  # bump when the cached per-scene results change meaning
 
 
 def run_observations(run_dir, set_id, parser):
-    """Keys, z_est, z_trk and keypoint pixels of one run's saved model, or None if it has none."""
+    """Keys, z_cam (depth in the estimated camera), z_trk and keypoint pixels of one run's saved model, or None."""
     import pycolmap
 
     sparse = run_dir / "sparse" / "0"
@@ -47,18 +50,17 @@ def run_observations(run_dir, set_id, parser):
     reg = list(rec.reg_image_ids())
     if len(reg) < 3:
         return None
-    centers = [rec.images[i].cam_from_world.inverse().translation for i in reg]
-    s_al, R_al, t_al = umeyama(np.array(centers), np.array([parser.pose(i).inverse().translation for i in reg]))
     w2c = {i: parser.pose(i).matrix() for i in reg}
     proj = {i: parser.camera(i).calibration_matrix() @ w2c[i] for i in reg}
     tracks, out = {}, defaultdict(list)
     for imid in reg:
         R, t = w2c[imid][:, :3], w2c[imid][:, 3]
+        est = rec.images[imid].cam_from_world.matrix()
         for p2d, pt in enumerate(rec.images[imid].points2D):
             if not pt.has_point3D():
                 continue
             pid = pt.point3D_id
-            z = (R @ (s_al * R_al @ rec.points3D[pid].xyz + t_al) + t)[2]
+            z = (est[:, :3] @ rec.points3D[pid].xyz + est[:, 3])[2]
             if pid not in tracks:
                 obs = [
                     (rec.images[el.image_id].points2D[el.point2D_idx].xy, proj[el.image_id])
@@ -70,7 +72,7 @@ def run_observations(run_dir, set_id, parser):
             zt = (R @ X + t)[2] if reproj <= REPROJ_GATE else -1.0
             if z > 0 and zt > 0:
                 out["key"].append((set_id, imid, p2d))
-                out["z_est"].append(z)
+                out["z_cam"].append(z)
                 out["z_trk"].append(zt)
                 out["pix"].append(np.floor(pt.xy).astype(int))  # COLMAP coordinates: floor is the containing pixel
     return {k: (v if k == "key" else np.array(v)) for k, v in out.items()} if out else None
@@ -96,8 +98,8 @@ def ref_labels(ref, pix, z_ref):
 
 
 def read_labels(read, modes, z_ref, groups):
-    """Per keypoint: misread, flagged (second mode) and truth in modes, with one scale per group (set, image)
-    fitted as the median z_ref / read over the group."""
+    """Per keypoint: misread, flagged (second mode), truth in modes and confirmed (misread, flagged and the reference
+    on the second mode), with one scale per group (set, image) fitted as the median z_ref / read over the group."""
     ids = {}
     gid = np.array([ids.setdefault(g, len(ids)) for g in groups])
     scale = np.full(len(read), np.nan)
@@ -109,8 +111,8 @@ def read_labels(read, modes, z_ref, groups):
     misread = np.abs(np.log(np.maximum(scale * read, 1e-9)) - lz) > LOG_THRESH
     lm = np.log(np.maximum(modes, 1e-9))
     flagged = np.abs(lm[:, 1] - lm[:, 0]) > 1e-9
-    truth_in = (np.abs(lm + np.log(scale)[:, None] - lz[:, None]) < LOG_THRESH).any(axis=1)
-    return misread, flagged, truth_in
+    near = np.abs(lm + np.log(scale)[:, None] - lz[:, None]) < LOG_THRESH
+    return misread, flagged, near.any(axis=1), misread & flagged & near[:, 1]
 
 
 def err_stats(e):
@@ -124,7 +126,8 @@ def set_row(lab, auc, arms):
     mis, flag, truth, edge = lab["misread"], lab["flagged"], lab["truth_in"], lab["edge"]
     lab_e = edge >= 0
     e = edge == 1
-    row = [len(mis), share(e, lab_e), share(mis), share(flag), share(mis, flag), share(flag, mis)]
+    row = [len(mis), share(e, lab_e), share(mis), share(flag), share(lab["confirmed"])]
+    row += [share(mis, flag), share(flag, mis)]
     row += [share(e, flag & lab_e), share(flag, e), share(truth, mis)]
     for arm in arms:
         row += [f"{auc[arm][t]:.2f}" if arm in auc else "" for t in range(len(THRESHOLDS))]
@@ -141,6 +144,7 @@ def analyze_scene(scene, exp, modes, arms, parser, images, dataset):
         sys.exit(f"{ref_path} missing: run scripts/write_ref_depth_eth3d.py first")
     refs = {}
     geo, sets, errs, pooled, missing = [], [], defaultdict(list), defaultdict(list), 0
+    paired, deltas = [], defaultdict(list)
     for mode in modes:
         path = dataset.testsets / scene / f"{mode}.yaml"
         if not path.exists():
@@ -197,8 +201,8 @@ def analyze_scene(scene, exp, modes, arms, parser, images, dataset):
             continue
         zr = np.array([z_ref[k] for k in keys])
         read = np.array([lab[k][0] for k in keys])
-        mis, flag, truth = read_labels(read, np.array([lab[k][1] for k in keys]), zr, [k[:2] for k in keys])
-        label = {k: (m_, f_, t_, lab[k][2]) for k, m_, f_, t_ in zip(keys, mis, flag, truth)}
+        mis, flag, truth, conf = read_labels(read, np.array([lab[k][1] for k in keys]), zr, [k[:2] for k in keys])
+        label = {k: (m_, f_, t_, lab[k][2], c_) for k, m_, f_, t_, c_ in zip(keys, mis, flag, truth, conf)}
         for i, name in enumerate(LABELS):
             pooled[(mode, name)].append(np.array([label[k][i] for k in keys]))
         for set_id in testsets:
@@ -206,26 +210,57 @@ def analyze_scene(scene, exp, modes, arms, parser, images, dataset):
             if ks:
                 cols = {n: np.array([label[k][i] for k in ks]) for i, n in enumerate(LABELS)}
                 sets.append([scene, mode, set_id] + set_row(cols, auc[set_id], arms))
+        # per run (arm, repeat, set): one scale from the estimated-camera depths to z_ref, then the error
+        scored = {}
+        for run, o in runs.items():
+            keep = np.array([k in label for k in o["key"]])
+            if keep.any():
+                kk = [k for k, kp in zip(o["key"], keep) if kp]
+                zr = np.array([z_ref[k] for k in kk])
+                z_est = np.median(zr / o["z_cam"][keep]) * o["z_cam"][keep]
+                scored[run] = (kk, np.abs(np.log(z_est) - np.log(zr)))
         for arm in arms:
             for r in range(exp["REPEATS"]):
-                parts = [o for (a, rr, _), o in runs.items() if a == arm and rr == r]
+                parts = [v for (a, rr, _), v in scored.items() if a == arm and rr == r]
                 if not parts:
                     continue
-                ks = [k for o in parts for k in o["key"]]
-                z_est = np.concatenate([o["z_est"] for o in parts])
-                keep = np.array([k in label for k in ks])
-                if not keep.any():
-                    continue
-                kk = [k for k, kp in zip(ks, keep) if kp]
-                err = np.abs(np.log(z_est[keep]) - np.log([z_ref[k] for k in kk]))
-                m_, e_ = np.array([label[k][0] for k in kk]), np.array([label[k][3] for k in kk])
-                subsets = {"all": np.ones(len(kk), bool), "edge": e_ == 1, "non_edge": e_ == 0, "misread": m_,
-                           "read_ok": ~m_}
-                for sub, sel in subsets.items():
+                kk, err = [k for p_ in parts for k in p_[0]], np.concatenate([p_[1] for p_ in parts])
+                for sub, sel in subsets(kk, label).items():
                     geo.append([scene, mode, arm, r, sub, int(sel.sum()), share(sel)] + err_stats(err[sel]))
-                errs[(mode, arm, "edge")].append(err[e_ == 1])
-                errs[(mode, arm, "non_edge")].append(err[e_ == 0])
-    return {"geo": geo, "sets": sets, "errs": dict(errs), "pooled": dict(pooled), "missing": missing}
+                    errs[(mode, arm, sub)].append(err[sel])
+        # paired: the same keypoint in the same repeat and set, scored by both arms
+        for a, c in PAIRS:
+            per_sub = defaultdict(list)
+            for (arm, r, set_id), (ka, ea) in scored.items():
+                if arm != a or (c, r, set_id) not in scored:
+                    continue
+                kc, ec = scored[(c, r, set_id)]
+                ia, ic = match(ka, kc)
+                d = ec[ic] - ea[ia]
+                for sub, sel in subsets([ka[i] for i in ia], label).items():
+                    if sub in PAIRED_SUBSETS:
+                        per_sub[sub].append(d[sel])
+            for sub in PAIRED_SUBSETS:
+                if per_sub[sub]:
+                    d = np.concatenate(per_sub[sub])
+                    paired.append([scene, mode, a, c, sub, len(d)] + delta_stats(d))
+                    deltas[(mode, a, c, sub)].append(d)
+    return {"geo": geo, "sets": sets, "errs": dict(errs), "pooled": dict(pooled), "missing": missing,
+            "paired": paired, "deltas": dict(deltas)}
+
+
+PAIRED_SUBSETS = ("all", "read_ok", "confirmed", "other_misread")
+
+
+def subsets(keys, label):
+    """Subset masks of keypoints from the shared labels."""
+    m_, e_, c_ = (np.array([label[k][i] for k in keys]) for i in (0, 3, 4))
+    return {"all": np.ones(len(keys), bool), "edge": e_ == 1, "non_edge": e_ == 0, "misread": m_, "read_ok": ~m_,
+            "confirmed": c_, "other_misread": m_ & ~c_}
+
+
+def delta_stats(d):
+    return [share(d < 0), f"{np.median(d):+.4f}", f"{d.mean():+.4f}"] if len(d) else ["", "", ""]
 
 
 def bootstrap(d, rng):
@@ -276,7 +311,7 @@ def main():
 
     results = {}
     for scene in args.scenes:
-        path = cache / f"{scene}.pkl"
+        path = cache / f"{scene}.v{CACHE_VERSION}.pkl"
         if path.exists():
             results[scene] = pickle.loads(path.read_bytes())
             continue
@@ -311,7 +346,7 @@ def main():
 
     geo_header = ["scene", "mode", "config", "repeat", "subset", "n", "share"]
     geo_header += ["err_median", "err_mean", "err_p90", f"share_err_gt_{LOG_THRESH}"]
-    set_header = ["scene", "mode", "set", "n_valid", "share_edge", "share_misread", "share_flagged"]
+    set_header = ["scene", "mode", "set", "n_valid", "share_edge", "share_misread", "share_flagged", "share_confirmed"]
     set_header += ["flag_precision_misread", "flag_recall_misread", "flag_precision_edge", "flag_recall_edge"]
     set_header += ["misread_truth_in_modes"] + [f"{a}_auc{t}" for a in arms for t in THRESHOLDS]
     geo = [row for r in results.values() for row in r["geo"]]
@@ -319,24 +354,36 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     write_csv(args.out / f"{args.experiment}_eth3d_geometry.csv", geo_header, geo)
     write_csv(args.out / f"{args.experiment}_eth3d_sets.csv", set_header, sets)
+    pair_header = ["scene", "mode", "first", "second", "subset", "n", "share_improved", "delta_median", "delta_mean"]
+    paired = [row for r in results.values() for row in r["paired"]]
+    write_csv(args.out / f"{args.experiment}_eth3d_geometry_paired.csv", pair_header, paired)
 
-    print("mode n_valid share_edge share_misread share_flagged precision_misread recall_misread truth_in_misread")
+    print("mode n_valid share_edge share_misread share_flagged share_confirmed precision_misread recall_misread "
+          "truth_in_misread")
     for mode in modes:
         cols = {n: [a for r in results.values() for a in r["pooled"].get((mode, n), [])] for n in LABELS}
         if not cols["misread"]:
             continue
-        m, f, t, e = (np.concatenate(cols[n]) for n in LABELS)
-        print(mode, len(m), share(e == 1, e >= 0), share(m), share(f), share(m, f), share(f, m), share(t, m))
-    print("\nmode config median_err_edge median_err_non_edge (n)")
+        m, f, t, e, c = (np.concatenate(cols[n]) for n in LABELS)
+        print(mode, len(m), share(e == 1, e >= 0), share(m), share(f), share(c), share(m, f), share(f, m), share(t, m))
+    subs = ("confirmed", "other_misread", "read_ok", "edge", "non_edge")
+    print("\nmode config median error (n): " + " ".join(subs))
     for mode in modes:
         for arm in arms:
             e = [np.concatenate([a for r in results.values() for a in r["errs"].get((mode, arm, s), [])] or [[]])
-                 for s in ("edge", "non_edge")]
-            if len(e[0]) or len(e[1]):
-                med = [f"{np.median(x):.4f} ({len(x)})" if len(x) else "-" for x in e]
-                print(mode, arm, *med)
+                 for s in subs]
+            if any(len(x) for x in e):
+                print(mode, arm, *[f"{np.median(x):.4f} ({len(x)})" if len(x) else "-" for x in e])
+    print("\nmode first second subset n share_improved delta_median delta_mean (pooled over scenes)")
+    for mode in modes:
+        for a, c in PAIRS:
+            for sub in PAIRED_SUBSETS:
+                d = [x for r in results.values() for x in r["deltas"].get((mode, a, c, sub), [])]
+                if d:
+                    d = np.concatenate(d)
+                    print(mode, a, c, sub, len(d), *delta_stats(d))
     n_arm_cols = set_header.index(f"{arms[0]}_auc{THRESHOLDS[0]}")
-    for column in ("share_edge", "share_misread"):
+    for column in ("share_confirmed", "share_misread"):
         print(f"\nsets by terciles of {column}: mean paired difference, bootstrap 95 % interval over sets")
         binning(sets, arms, set_header.index(column), n_arm_cols)
     print(f"\nmissing runs (no sparse model): {sum(r['missing'] for r in results.values())}")
