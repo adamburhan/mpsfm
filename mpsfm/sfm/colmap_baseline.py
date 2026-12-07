@@ -14,6 +14,14 @@ from mpsfm.utils.io import get_keypoints, get_matches
 from mpsfm.utils.parsers import read_unique_pairs
 
 
+def open_database(path):
+    """Open or create a COLMAP database (Database.open in newer pycolmap, the constructor in older)."""
+    try:
+        return pycolmap.Database.open(str(path))
+    except (AttributeError, TypeError):
+        return pycolmap.Database(str(path))
+
+
 def colmap_reconstruct(conf, references, cache_dir, sfm_outputs_dir, scene_parser, models):
     """Largest COLMAP model as a reconstruction holding every test-set image; unregistered ones have no pose."""
     conf = OmegaConf.merge(MpsfmMapper.default_conf, conf)
@@ -37,10 +45,11 @@ def colmap_reconstruct(conf, references, cache_dir, sfm_outputs_dir, scene_parse
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     db_path = out / "database.db"
+    open_database(db_path).close()  # import_images needs an existing database
     camera_mode = pycolmap.CameraMode.PER_IMAGE
     pycolmap.import_images(str(db_path), str(scene_parser.rgb_dir), camera_mode, image_names=references)
     gt_ids = {im.name: imid for imid, im in scene_parser.rec.images.items()}
-    db = pycolmap.Database(str(db_path))
+    db = open_database(db_path)
     db_ids = {}
     for image in db.read_all_images():
         db_ids[image.name] = image.image_id
