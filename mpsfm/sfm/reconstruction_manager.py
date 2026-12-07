@@ -1,4 +1,5 @@
 from mpsfm.baseclass import BaseClass
+from mpsfm.sfm.colmap_baseline import colmap_reconstruct
 from mpsfm.sfm.mapper import MpsfmMapper
 
 
@@ -33,6 +34,8 @@ class ReconstructionManager(BaseClass):
             print("\tSTARTING RECONSTRUCTION")
             self.log(f"for {scene} and images {references} with imids {kwargs['ref_imids']}", level=1)
         print(50 * "=")
+        if self.conf.get("baseline") == "colmap" and not extract_only:
+            return colmap_reconstruct(self.conf, references, cache_dir, sfm_outputs_dir, scene_parser, self.models)
         MpsfmMapper.freeze_conf = False
         self.incremental_mapper = MpsfmMapper(
             conf=self.conf,

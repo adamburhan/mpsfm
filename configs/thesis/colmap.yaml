@@ -1,0 +1,5 @@
+# Standard COLMAP (no depth) on the same features, matches and exhaustive pairs; intrinsics known and fixed.
+baseline: colmap
+dataset:
+  resize_max: null
+pairs_type: exhaustive
