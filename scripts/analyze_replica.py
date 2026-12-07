@@ -23,6 +23,7 @@ from table import parse_experiment  # noqa: E402  (scripts/ is on sys.path when 
 LOG_THRESH = 0.05  # log-depth distance that counts as a different surface
 REPROJ_GATE = 3.0  # px; the true-pose triangulation must explain the track
 SURF_RADIUS = 3  # px; the true depth map must show the reference surface this close to the keypoint
+TRUE_PRIOR = "gtdepth"  # extractors.depth of the true-depth arms
 PAIRS = [("unimodal", "maxmix"), ("unimodal_robust", "maxmix_robust")]
 PAIRS += [("masked", "maxmix"), ("masked_robust", "maxmix_robust")]
 PAIRS += [("unimodal", "unimodal_cauchy"), ("unimodal", "unimodal_filter")]
@@ -282,24 +283,44 @@ def shared_labels(sm, prior, gt_depth):
     pix = {}
     for o in sm.values():
         pix.update(zip(o["key"], map(tuple, o["pix"])))
-    surface = {}
+    surface, nearest = {}, {}
     for imid in sorted({k[1] for k in ref}):
         ks = [k for k in ref if k[1] == imid]
-        ok = surface_ok(gt_depth(imid), np.array([pix[k] for k in ks]), np.array([z_ref[k] for k in ks]))
+        gt, p = gt_depth(imid), np.array([pix[k] for k in ks])
+        ok = surface_ok(gt, p, np.array([z_ref[k] for k in ks]))
         surface.update(zip(ks, ok))
+        # true depth at full resolution in the containing pixel, against the pipeline's interpolated read
+        h, w = gt.shape
+        inb = (p[:, 0] >= 0) & (p[:, 0] < w) & (p[:, 1] >= 0) & (p[:, 1] < h)
+        nearest.update(zip(ks, np.where(inb, gt[p[:, 1].clip(0, h - 1), p[:, 0].clip(0, w - 1)], 0.0)))
     valid = {k for k, (_, agree) in ref.items() if agree and surface[k]}
     counts = {"n_keys": len(ref), "n_valid": len(valid)}
     counts["dropped_disagree"] = sum(1 for k, (_, agree) in ref.items() if not agree and surface[k])
     counts["dropped_no_surface"] = sum(1 for k in ref if not surface[k])
-    shares, out = {}, {}
+    shares, out, reads = {}, {}, None
     for group in dict.fromkeys(prior[s] for s, _ in sm):
         misread = read_misread([o for (s, _), o in sm.items() if prior[s] == group], z_ref)
         vk = [k for k in valid if k in misread]
         shares[group] = np.mean([misread[k] for k in vk]) if vk else None
+        if group == TRUE_PRIOR:
+            reads = read_cross(vk, misread, nearest, z_ref)
         for (s, r), o in sm.items():
             if prior[s] == group:
                 out[(s, r)] = relabel(o, valid, z_ref, misread)
-    return out, counts, shares
+    return out, counts, shares, reads
+
+
+def read_cross(keys, misread, nearest, z_ref):
+    """Misread under the pipeline read and under the nearest full-resolution true depth, and their 2x2 counts."""
+    ok = [k for k in keys if nearest[k] > 0]
+    pipe = np.array([misread[k] for k in ok], dtype=bool)
+    near = np.array([abs(np.log(nearest[k]) - np.log(z_ref[k])) > LOG_THRESH for k in ok], dtype=bool)
+    return {
+        "n": len(ok), "misread_pipeline": f"{pipe.mean():.4f}" if ok else "",
+        "misread_nearest": f"{near.mean():.4f}" if ok else "", "both": int((pipe & near).sum()),
+        "only_pipeline": int((pipe & ~near).sum()), "only_nearest": int((~pipe & near).sum()),
+        "neither": int((~pipe & ~near).sum()), "nearest_invalid": len(keys) - len(ok),
+    }
 
 
 def concat(runs):
@@ -354,13 +375,15 @@ def main():
         if prior[stem] is None:
             sys.exit(f"configs/{conf}.yaml does not set extractors.depth")
     groups = list(dict.fromkeys(prior.values()))
-    shared, labels = {}, []
+    shared, labels, reads = {}, [], []
     for scene in exp["SCENES"]:
         for mode in exp["MODES"]:
             sm = {(s, r): o for (sc, m, s, r), o in runs.items() if sc == scene and m == mode}
             if not sm:
                 continue
-            relabelled, counts, shares = shared_labels(sm, prior, parsers[scene].gt_depth)
+            relabelled, counts, shares, cross = shared_labels(sm, prior, parsers[scene].gt_depth)
+            if cross is not None:
+                reads.append([scene, mode] + list(cross.values()))
             shared.update({(scene, mode, s, r): o for (s, r), o in relabelled.items()})
             fmt = [f"{shares[g]:.4f}" if shares.get(g) is not None else "" for g in groups]
             labels.append([scene, mode] + list(counts.values()) + fmt)
@@ -384,6 +407,10 @@ def main():
     label_header = ["scene", "mode", "n_keys", "n_valid", "dropped_disagree", "dropped_no_surface"]
     label_header += [f"misread_share_{g}" for g in groups]
     write_csv(args.out / f"{args.experiment}_labels.csv", label_header, labels)
+    read_header = ["scene", "mode", "n", "misread_pipeline", "misread_nearest", "both", "only_pipeline"]
+    read_header += ["only_nearest", "neither", "nearest_invalid"]
+    if reads:
+        write_csv(args.out / f"{args.experiment}_reads.csv", read_header, reads)
 
     print("config mode n misread_share err_median_read_ok err_median_misread (pooled over scenes and repeats)")
     for stem in stems:
@@ -411,6 +438,10 @@ def main():
     print("\n" + " ".join(label_header))
     for row in labels:
         print(" ".join(str(v) for v in row))
+    if reads:
+        print(f"\ntrue-depth arms, misread by read: {' '.join(read_header)}")
+        for row in reads:
+            print(" ".join(str(v) for v in row))
     print(f"\nmissing runs (no sparse model or no dumps): {len(missing)}")
     for m in missing:
         print("  ", *m)
