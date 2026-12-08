@@ -27,7 +27,7 @@ from matplotlib.ticker import FormatStrFormatter, MaxNLocator, NullFormatter
 from matplotlib.transforms import Bbox
 
 NEAR, FAR, MIX, DARK, GREY = "#B5541F", "#22628A", "#7B4B7F", "#1F2A33", "#6B7780"
-LIGHT, CAM, POINTS, MATCH = "#E8ECEF", "#A7B0B6", "#9AA3A9", "#F2C14E"
+LIGHT, CAM, POINTS, MATCH = "#E8ECEF", "#A7B0B6", "#8A949B", "#F2C14E"
 TITLE, LABEL, ANNOT = 8, 7, 6.5  # pt: panel titles, axis labels, annotations and ticks
 LW_CURVE, LW_REF, LW_HL = 1.4, 0.8, 1.2  # curves, reference lines, highlighted frames
 COST_CLIP = 12.5  # 0.5 * 5^2, when no switch is in range
@@ -137,13 +137,11 @@ def place(ax, text, xy, taken, offsets, lead=True, **kw):
         a.remove()
 
 
-R_, L_, U_, D_ = (7, 0, "left", "center"), (-7, 0, "right", "center"), (0, 6, "center", "bottom"), \
-    (0, -6, "center", "top")
+R_, L_ = (7, 0, "left", "center"), (-7, 0, "right", "center")
 _DIRS = [(1, 0, "left", "center"), (-1, 0, "right", "center"), (0, 1, "center", "bottom"), (0, -1, "center", "top"),
          (0.7, 0.7, "left", "bottom"), (-0.7, 0.7, "right", "bottom"), (0.7, -0.7, "left", "top"),
          (-0.7, -0.7, "right", "top")]
 AROUND = [(r * x, r * y, ha, va) for r in (7, 16, 26) for x, y, ha, va in _DIRS]  # rings of growing radius
-VERTICAL = [(0, r * y, "center", va) for r in (7, 16, 26) for y, va in ((1, "bottom"), (-1, "top"))]
 
 
 def separate(fig, anns, left_in, right_in):
@@ -211,8 +209,8 @@ def top_down(ax, scene, info):
     p, c2 = (scene["xyz"] - centre) @ A.T, (C - centre) @ A.T
     lo, hi = np.percentile(p, [2, 98], axis=0)
     p = p[np.all((p >= lo) & (p <= hi), axis=1)]
-    p = p[np.random.default_rng(0).permutation(len(p))[:3000]]  # thinned so the frustums read
-    ax.scatter(*p.T, s=0.08, color=POINTS, alpha=0.6, linewidths=0, rasterized=True)
+    p = p[np.random.default_rng(0).permutation(len(p))[:6000]]  # thinned so the frustums read
+    ax.scatter(*p.T, s=0.3, color=POINTS, alpha=0.8, linewidths=0, rasterized=True)
     L = 0.06 * np.ptp(np.vstack([p, c2]), axis=0).max()
     order = sorted(range(len(C)), key=lambda n: int(scene["ids"][n]) in (info["source"], info["second"]))
     tips = {}
@@ -287,32 +285,29 @@ def fig_pipeline(rec, arr, scene, info, out, labels):
                                    alpha=0.7, shrinkA=3.5))
     fig.add_artist(Rectangle(inch(0.03, 0.02), 6.44 / W, 3.31 / H1, transform=fig.transFigure, fill=False, ec=LIGHT,
                              lw=1.0))
-    for x, t in zip([0.1, 2.66, 4.36], ["(a) Where is the feature?", "(b) What does the second\nhypothesis add?",
-                                        "(c) Which hypothesis do the\nother views support?"]):
+    for x, t in zip([0.1, 3.72], ["(a) Where is the feature?", "(c) Which hypothesis do the\nother views support?"]):
         fig.text(*inch(x, 3.25), t, va="top", fontsize=TITLE, fontweight="bold")
-    top, row_a, row_b = 2.88, 1.33, (0.12, 0.95)  # common grid of the zoom: panel tops, row A bottom, row B
+    fig.text(*inch(0.1, 1.62), "(b) Two depth hypotheses", va="top", fontsize=TITLE, fontweight="bold")
     kp = arr["kp"]
-    # (a) source image (row A); RGB crop and depth patch at the sampling resolution of the fit (row B)
+    # (a) source image with the crop's box
     small, cs = arr["src_small"], float(arr["src_scale"])
-    hs = top - row_a
-    ax_s = bare(ax_(0.1, row_a, hs * small.shape[1] / small.shape[0], hs), DARK, LW_HL)
+    hs = 1.36
+    ax_s = bare(ax_(0.1, 1.72, hs * small.shape[1] / small.shape[0], hs), DARK, LW_HL)
     ax_s.imshow(small)
     ax_s.text(0.03, 0.04, rec["source"]["name"], transform=ax_s.transAxes, fontsize=ANNOT, color="white")
     crop, (ox, oy) = arr["src_crop"], arr["src_crop_origin"]
     ax_s.add_patch(Rectangle((ox * cs, oy * cs), crop.shape[1] * cs, crop.shape[0] * cs, fill=False, ec="white",
                              lw=0.9))
-    hb = row_b[1] - row_b[0]
-    ax_c = bare(ax_(0.1, row_b[0], hb, hb))
+    # (b) three equal squares: RGB crop, predicted depth at the fit's sampling resolution, the two-mode model
+    sq, y0 = 0.88, 0.4
+    ax_c = bare(ax_(0.1, y0, sq, sq))
     ax_c.imshow(crop, extent=(ox, ox + crop.shape[1], oy + crop.shape[0], oy))
     ax_c.plot(*kp, "+", color="white", ms=7, mew=1.0)
     ax_c.set_title("image", pad=2)
-    for xa in (ox, ox + crop.shape[1]):
-        fig.add_artist(ConnectionPatch((xa * cs, (oy + crop.shape[0]) * cs), (xa, oy), "data", "data", axesA=ax_s,
-                                       axesB=ax_c, color=GREY, lw=0.5))
     valid, disk = arr["patch_valid"], arr["patch_disk"]
     (r0, c0), (cw, ch) = arr["patch_origin_cell"], arr["patch_cell_px"]
     ext = (c0 * cw, (c0 + valid.shape[1]) * cw, (r0 + valid.shape[0]) * ch, r0 * ch)
-    ax_d = bare(ax_(0.1 + hb + 0.12, row_b[0], hb, hb))
+    ax_d = bare(ax_(1.12, y0, sq, sq))
     im = ax_d.imshow(np.where(valid, arr["patch"] * to_prior, np.nan), extent=ext, interpolation="nearest",
                      cmap="viridis")
     for i, j in zip(*np.nonzero(~valid | ~disk)):  # hatched: invalid; veiled: valid but outside the fit's disk
@@ -320,56 +315,53 @@ def fig_pipeline(rec, arr, scene, info, out, labels):
         ax_d.add_patch(Rectangle(cell, cw, ch, fc="white", ec=GREY, lw=0, hatch="////") if not valid[i, j] else
                        Rectangle(cell, cw, ch, fc="white", alpha=0.55, lw=0))
     ax_d.plot(*kp, "+", color="white", ms=7, mew=1.0)
-    ax_d.set_title(f"depth ({cw:.0f} px cells)", pad=2)
-    cb = fig.colorbar(im, cax=ax_(0.1 + 2 * hb + 0.17, row_b[0], 0.06, hb))
+    ax_d.set_title("predicted depth", pad=2)
+    cb = fig.colorbar(im, cax=ax_(2.05, y0, 0.06, sq))
     cb.ax.yaxis.set_major_locator(MaxNLocator(3))
     cb.ax.tick_params(width=0.5, length=2)
     cb.set_label(f"[{unit}]", labelpad=1)
     cb.outline.set_linewidth(0.5)
-    # (b) depth hypotheses above, patch samples below, one depth axis
+    ax_g = ax_(2.62, y0, sq, sq)  # bumps in log depth with the factor's sigmas and weights, a rug of the samples
     sam = arr["samples"] * to_prior
-    fm = np.array(rec["factor"]["modes"]) * u  # = fitted modes x prior_to_metres
-    fs = np.array(rec["factor"]["sigmas"])
-    lo = min(sam.min(), (fm * np.exp(-fs)).min()) / 1.12
-    hi = max(sam.max(), (fm * np.exp(fs)).max()) * 1.12
-    ax_k = ax_(3.32, 2.2, 0.98, 0.45)  # hypotheses
-    ax_p = ax_(3.32, 1.7, 0.98, 0.45)  # samples
-    edges = np.exp(np.linspace(np.log(lo), np.log(hi), 30))
-    ax_p.hist(sam, bins=edges, color=LIGHT, ec=GREY, lw=0.4)
-    ax_p.yaxis.set_major_locator(MaxNLocator(3, integer=True))
-    ax_p.set_xlabel(f"depth [{unit}]", labelpad=1)
-    for a in (ax_k, ax_p):
-        log_ticks(a, 5)
-        a.set_xlim(lo, hi)
-    ax_k.set_ylim(0, 1)
-    ax_k.set_yticks([])
-    ax_k.spines["left"].set_visible(False)
-    ax_k.tick_params(axis="x", labelbottom=False)
-    fig.text(*inch(3.27, 2.2 + 0.225), "hypotheses", ha="right", va="center", fontsize=ANNOT, color=GREY)
-    fig.text(*inch(3.1, 1.7 + 0.225), "samples", ha="right", va="center", fontsize=ANNOT, color=GREY)
-    taken = []
-    for k in (0, 1):  # line at the depth with a +-1 sigma bar; the band below the lines is the laser label's
-        ax_k.plot([fm[k]] * 2, [0.45, 1], color=comp[k][2], lw=LW_CURVE, solid_capstyle="butt")
-        ax_k.errorbar(fm[k], 0.72, xerr=[[fm[k] * (1 - np.exp(-fs[k]))], [fm[k] * (np.exp(fs[k]) - 1)]],
-                      color=comp[k][2], lw=LW_REF, capsize=2, capthick=LW_REF)
-    texts = [f"{comp[0][1]}:\nread at the\nkeypoint", f"{comp[1][1]}:\nsecond\nmode"]
-    names = [ax_k.annotate(texts[k], (fm[k], 1), xycoords=ax_k.get_xaxis_transform(), xytext=(0, 3),
-                           textcoords="offset points", ha="center", va="bottom", color=comp[k][2], fontsize=ANNOT,
-                           linespacing=1) for k in (0, 1)]
-    separate(fig, [names[k] for k in np.argsort(fm)], 2.66, 4.33)
+    fm, fs, fw = np.array(rec["factor"]["modes"]) * u, *(np.array(rec["factor"][k]) for k in ("sigmas", "weights"))
     rx = laser_depth(rec)
-    if rx is not None:  # triangle on the hypotheses' baseline, label beside it away from the other hypothesis
-        sup = rec["reference"]["supports"]
-        ax_k.plot(rx, 0, "^", ms=5, color=DARK, clip_on=False, zorder=5)
-        side = [R_, L_] if rx >= fm[1 - sup] else [L_, R_]
-        place(ax_k, "laser scan", (rx, 0.25), taken, [(s[0], s[1], s[2], "center") for s in side], fontsize=ANNOT)
-    fig.text(*inch(2.66, 1.2), "width: sample spread and predicted\ndepth uncertainty; equal weights", va="top",
-             fontsize=ANNOT, color=GREY, linespacing=1.1)
-    # (c) second view: source ray, both candidates, the measured match (and the two runs' landmarks); the whole view
+    span = [*sam, *(fm * np.exp(-2.5 * fs)), *(fm * np.exp(2.5 * fs))] + ([rx] if rx is not None else [])
+    lo, hi = min(span) / 1.05, max(span) * 1.05
+    xs = np.exp(np.linspace(np.log(lo), np.log(hi), 400))
+    bumps = [fw[k] * np.exp(-0.5 * (np.log(xs / fm[k]) / fs[k]) ** 2) / (fs[k] * np.sqrt(2 * np.pi)) for k in (0, 1)]
+    ax_g.set_xscale("log")
+    ax_g.set_xlim(lo, hi)
+    ax_g.set_ylim(0, 1.45 * max(b.max() for b in bumps))
+    ax_g.set_title("two-mode model", pad=2)
+    for k in (0, 1):
+        ax_g.fill_between(xs, bumps[k], color=comp[k][2], alpha=0.18, lw=0)
+        ax_g.plot(xs, bumps[k], color=comp[k][2], lw=LW_REF)
+    ax_g.plot([fm[0]] * 2, [0, bumps[0].max()], color=DARK, ls=(0, (2, 1.5)), lw=0.6)  # the read, up to d_1's peak
+    tr = ax_g.get_xaxis_transform()
+    ax_g.vlines(sam, 0.05, 0.13, transform=tr, color=GREY, lw=0.4)
+    if rx is not None:
+        ax_g.plot(rx, 0, "^", ms=4.5, color=DARK, transform=tr, clip_on=False, zorder=5)
+    nice = [v for v in (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12, 15, 20, 30) if lo <= v <= hi]
+    ax_g.set_xticks([nice[i] for i in np.linspace(0, len(nice) - 1, min(3, len(nice))).round().astype(int)])
+    ax_g.xaxis.set_major_formatter(FormatStrFormatter("%g"))
+    ax_g.xaxis.set_minor_formatter(NullFormatter())
+    ax_g.set_yticks([])
+    ax_g.spines[["top", "right", "left"]].set_visible(False)
+    ax_g.set_xlabel(f"depth [{unit}]", labelpad=1)
+    peaks = [ax_g.annotate(comp[k][1], (fm[k], bumps[k].max()), xytext=(0, 2), textcoords="offset points",
+                           ha="center", va="bottom", color=comp[k][2], fontsize=ANNOT) for k in (0, 1)]
+    separate(fig, [peaks[k] for k in np.argsort(fm)], 2.4, 3.6)
+    taken = sum((curve_boxes(ax_g, xs[::8], b[::8]) for b in bumps), [])
+    taken += [Text.get_window_extent(a, fig.canvas.get_renderer()) for a in peaks]
+    place(ax_g, "read", (fm[0], 0.45 * ax_g.get_ylim()[1]), taken, [R_, L_, (12, 0, "left", "center"),
+                                                                   (-12, 0, "right", "center")],
+          lead=False, fontsize=ANNOT - 1, color=DARK)
+    # (c) second view: source ray and markers, a marker legend, the runs' note, the whole view with the crop's box
     sc, (sx0, sy0) = arr["sec_crop"], arr["sec_crop_origin"]
-    hv = top - row_a
-    wv = hv * sc.shape[1] / sc.shape[0]
-    ax_v = bare(ax_(4.36, row_a, wv, hv), GREY, LW_HL)
+    wv = 2.3
+    hv = wv * sc.shape[0] / sc.shape[1]
+    xv, top = 3.72 + (2.72 - wv) / 2, 2.9
+    ax_v = bare(ax_(xv, top - hv, wv, hv), GREY, LW_HL)
     ax_v.imshow(sc, extent=(sx0, sx0 + sc.shape[1], sy0 + sc.shape[0], sy0))
     ax_v.plot(*np.atleast_2d(arr["epipolar"]).T, color="white", lw=0.7,
               path_effects=[pe.Stroke(linewidth=1.7, foreground=DARK), pe.Normal()])
@@ -377,20 +369,18 @@ def fig_pipeline(rec, arr, scene, info, out, labels):
     ax_v.set_ylim(sy0 + sc.shape[0], sy0)
     pc, pm = arr["p_cand"], arr["p_match"]
     cmp_d = compare_depth(rec)
-    shown = [(pc[0], comp[0][1], dict(marker="o", ms=7, mfc="none", mec=comp[0][2], mew=1.6), comp[0][2]),
-             (pc[1], comp[1][1], dict(marker="D", ms=6, mfc="none", mec=comp[1][2], mew=1.6), comp[1][2]),
-             (pm, "match", dict(marker="x", ms=6, color="black", mew=1.4), DARK)]
+    shown = [(pc[0], comp[0][1], dict(marker="o", ms=7, mfc="none", mec=comp[0][2], mew=1.6)),
+             (pc[1], comp[1][1], dict(marker="D", ms=6, mfc="none", mec=comp[1][2], mew=1.6)),
+             (pm, "measured match", dict(marker="x", ms=6, color="black", mew=1.4))]
     if cmp_d is not None:
-        pcmp = arr["p_compare"]
-        if np.isfinite(pcmp).all():
-            shown.append((pcmp, "unimodal run", dict(marker="s", ms=6, mfc="none", mec=DARK, mew=1.2), DARK))
-        shown.append((arr["p_final"], "max-mixture run", dict(marker="o", ms=3.5, color=MIX, mew=0), MIX))
-    for q, _, style, _ in shown:
+        if np.isfinite(arr["p_compare"]).all():
+            shown.append((arr["p_compare"], "unimodal run", dict(marker="s", ms=6, mfc="none", mec=DARK, mew=1.2)))
+        shown.append((arr["p_final"], "max-mixture run", dict(marker="o", ms=3.5, color=MIX, mew=0)))
+    for q, _, style in shown:
         ax_v.plot(*q, ls="", **style)
-    taken = [marker_box(ax_v, q) for q, *_ in shown]
-    for n, (q, text, _, col) in enumerate(shown):  # beside the marker, candidates preferably away from each other
-        first = ([R_, L_] if pc[n][0] >= pc[1 - n][0] else [L_, R_]) if n < 2 else VERTICAL
-        place(ax_v, text, q, taken, first + AROUND, color=col, fontsize=ANNOT, bbox=BOX)
+    ax_v.legend([plt.Line2D([], [], ls="", **st) for *_, st in shown], [t for _, t, _ in shown], loc="upper center",
+                bbox_to_anchor=(0.5, -0.01), ncol=3, frameon=False, handletextpad=0.1, columnspacing=0.6,
+                labelspacing=0.3, borderaxespad=0.2, fontsize=ANNOT)
     bar = 50 if sc.shape[1] < 600 else 100
     bx, by = sx0 + 0.05 * sc.shape[1], sy0 + 0.93 * sc.shape[0]
     ax_v.plot([bx, bx + bar], [by, by], color="white", lw=2, solid_capstyle="butt")
@@ -398,15 +388,17 @@ def fig_pipeline(rec, arr, scene, info, out, labels):
     ax_v.text(0.03, 0.96, rec["second_view"]["name"], transform=ax_v.transAxes, fontsize=ANNOT, color="white",
               va="top")
     if cmp_d is not None:
-        note = f"landmark: max-mixture run {rec['final_depth'] * u:.2f} m,\nunimodal run {cmp_d:.2f} m"
-        note += "" if rx is None else f", laser scan {rx:.2f} m"
+        note = f"landmark: max-mixture run {rec['final_depth'] * u:.2f} m, unimodal run {cmp_d:.2f} m"
+        note += "" if rx is None else f",\nlaser scan {rx:.2f} m"
     else:
         note = f"final estimate: {comp[rec['active']][0]}"
         note += f"; {support_text(rec, comp)}" if support_text(rec, comp) else ""
-    fig.text(*inch(4.36 + wv / 2, row_a - 0.05), note, ha="center", va="top", fontsize=ANNOT, linespacing=1.1)
+    yl = top - hv - (0.33 if len(shown) > 3 else 0.2)  # under the legend
+    fig.text(*inch(3.72 + 1.36, yl), note, ha="center", va="top", fontsize=ANNOT, linespacing=1.1)
     full, ss = arr["sec_small"], float(arr["sec_scale"])
-    wf = hb * full.shape[1] / full.shape[0]
-    ax_f = bare(ax_(4.36 + (wv - wf) / 2, row_b[0], wf, hb), GREY, LW_HL)
+    hf = yl - 0.3 - 0.1
+    wf = hf * full.shape[1] / full.shape[0]
+    ax_f = bare(ax_(3.72 + (2.72 - wf) / 2, 0.1, wf, hf), GREY, LW_HL)
     ax_f.imshow(full)
     ax_f.add_patch(Rectangle((sx0 * ss, sy0 * ss), sc.shape[1] * ss, sc.shape[0] * ss, fill=False, ec="white", lw=0.9))
     for e in ("pdf", "png"):
@@ -516,10 +508,13 @@ def captions(rec, out, labels):
     tex = rf"""% scripts/fig_method.py, run {rec['run']}, commit {rec['commit']}
 \caption{{Method overview on ETH3D \emph{{{rec['scene']}}}: photographs, matches and predicted depth, bundle adjustment
 with depth factors, and the reconstruction from above (source $C_{{{i}}}$ dark, second view $C_{{{j}}}$ grey,
-landmark $\ell_j$ purple). (a) The keypoint and its depth patch; (b) the two depth hypotheses, {name[0]} read at the
-keypoint and the second mode {name[1]}, with $\pm1\sigma$ bars, over the patch samples; (c) two-view geometry: both
-hypotheses projected along the source ray into $C_{{{j}}}$ against the measured match. Bundle adjustment selects the
-hypothesis nearest the landmark's current depth; rust marks the nearer hypothesis, blue the farther. {unit}{runs}}}
+landmark $\ell_j$ purple). (a) The keypoint; (b) its image patch, the predicted depth at the fit's sampling
+resolution, and the two-mode depth model of this observation, {name[0]} the read at the keypoint (dashed) and {name[1]}
+the second mode: component widths combine the spread of the patch samples (grey ticks) and the predicted depth
+uncertainty, weights are equal{'; triangle: laser scan' if rx is not None else ''}; (c) two-view geometry: both
+hypotheses projected along the source ray (white line) into $C_{{{j}}}$ against the measured match. Bundle adjustment
+selects the hypothesis nearest the landmark's current depth; rust marks the nearer hypothesis, blue the farther.
+{unit}{runs}}}
 
 \caption{{(a) Factors around $\ell_j$ in the last global bundle adjustment; the per-image scale $s_{{{i}}}$ is fixed
 during bundle adjustment and re-estimated between rounds. (b) Cost of this observation against the landmark depth in
