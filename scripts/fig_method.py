@@ -469,8 +469,8 @@ triangle marks the laser scan. (c) Both candidates projected along the source ra
 (\texttt{{{tt(rec['second_view']['name'])}}}): the {surf[closer]} hypothesis projects closer to the measured match.
 {unit} {runs}}}
 
-\caption{{(a) Factors around landmark $\ell_j$; the per-image scale $s_{{{i}}}$ is fixed during each bundle-adjustment solve and
-re-estimated between rounds. (b) The factor's likelihood of the landmark depth in $C_{{{i}}}$, on the same scale in
+\caption{{(a) Factors around landmark $\ell_j$; the per-image scale $s_{{{i}}}$ is estimated when the image is registered and
+held fixed in bundle adjustment. (b) The factor's likelihood of the landmark depth in $C_{{{i}}}$, on the same scale in
 both rows: the max-mixture factor takes the larger of its two weighted components, and the cost in bundle adjustment
 is the negative logarithm. At the reconstructed depth ({fx}) the landmark is {z_uni:.1f}$\sigma$ from the unimodal
 read and {z_mix:.1f}$\sigma$ from {comp[act][0]}, each in units of its own component's $\sigma$. {unit}}}
