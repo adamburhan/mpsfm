@@ -198,6 +198,8 @@ def top_down(ax, scene, info):
     R, C = scene["R"], -np.einsum("nji,nj->ni", scene["R"], scene["t"])
     centre = C.mean(0)
     A = np.linalg.svd(C - centre, full_matrices=False)[2][:2]  # the two axes of largest camera spread
+    if np.cross(A[0], A[1]) @ R[:, 1].mean(0) > 0:  # image y points down: seen from above, not mirrored
+        A[1] = -A[1]
     p, c2 = (scene["xyz"] - centre) @ A.T, (C - centre) @ A.T
     lo, hi = np.percentile(p, [2, 98], axis=0)
     p = p[np.all((p >= lo) & (p <= hi), axis=1)]
@@ -317,6 +319,10 @@ def fig_pipeline(rec, arr, scene, info, out, labels):
         ax_g.fill_between(xs, bumps[k], color=comp[k][2], alpha=0.18, lw=0, zorder=2)
         ax_g.plot(xs, bumps[k], color=comp[k][2], lw=LW_CURVE, zorder=3)
     ax_g.plot([fm[0]] * 2, [0, 0.97 * ytop], color=DARK, ls=(0, (2, 1.5)), lw=0.7, zorder=4)
+    if laser_depth(rec) is not None:  # the independent reference, on the axis
+        ax_g.plot(laser_depth(rec), 0, "^", ms=5, color=DARK, clip_on=False, zorder=6)
+        ax_g.annotate("laser scan", (laser_depth(rec), 0), xytext=(20, 13), textcoords="offset points", ha="left",
+                      fontsize=ANNOT, color=DARK, arrowprops=dict(arrowstyle="-", color=DARK, lw=0.5, shrinkB=3))
     nice_ticks(ax_g, lo, hi)
     ax_g.set_yticks([])
     ax_g.spines[["top", "right", "left"]].set_visible(False)
@@ -454,7 +460,7 @@ def captions(rec, out, labels):
 \caption{{Method overview on ETH3D \emph{{{rec['scene']}}}: (a) the source observation in $C_{{{i}}}$
 (\texttt{{{tt(rec['source']['name'])}}}), its image crop and predicted depth with the fitting patch outlined; (b) the
 two candidate depths of this observation, {name[0]} the sampled depth at the keypoint and {name[1]} the second mode
-(bars: patch samples, counts, scaled; curves: the two hypotheses with their uncertainty, equal weights); (c) both
+(bars: patch samples, counts, scaled; curves: the two hypotheses with their uncertainty, equal weights; triangle: laser scan); (c) both
 hypotheses projected along the source ray into $C_{{{j}}}$ (\texttt{{{tt(rec['second_view']['name'])}}}) against the
 measured feature. {unit} In $C_{{{j}}}$, the {surf[closer]} hypothesis projects closer to the measured feature.
 {runs}}}
