@@ -20,16 +20,17 @@ matplotlib.use("Agg")
 import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.patches import ConnectionPatch, FancyArrowPatch, Polygon, Rectangle
+from matplotlib.patches import FancyArrowPatch, Polygon, Rectangle
 from matplotlib.text import Text
 from matplotlib.ticker import FormatStrFormatter, MaxNLocator, NullLocator
 from matplotlib.transforms import Bbox
 
 NEAR, FAR, MIX, DARK, GREY = "#B5541F", "#22628A", "#7B4B7F", "#1F2A33", "#6B7780"
 LIGHT, CAM, POINTS, MATCH = "#E8ECEF", "#D3D8DC", "#8A949B", "#F2C14E"
-TITLE, LABEL, ANNOT = 8, 7, 6.5  # pt: panel titles, axis labels, annotations and ticks
+TITLE, LABEL, ANNOT = 8, 7.5, 7  # pt: panel titles, axis labels, annotations and ticks
 LW_CURVE, LW_REF, LW_HL = 1.4, 0.8, 1.2  # curves, reference lines, highlighted frames
 W, H1, H2 = 6.5, 4.25, 2.6
+XB = 2.1  # in: left edge of panel (b)
 BOX = dict(fc="white", ec="none", pad=0.6, alpha=0.85)
 plt.rcParams.update({
     "font.family": "serif", "font.serif": ["CMU Serif", "DejaVu Serif"], "mathtext.fontset": "cm",
@@ -271,17 +272,21 @@ def fig_pipeline(rec, arr, scene, info, out, labels):
     # lower row: (a) source observation, (b) candidate depths, (c) reprojection in the second view
     top, s_ = H1 - 1.62, 0.9  # titles' top, square size
     titles = {}
-    for x, t in ((0.15, "(a) Source observation"), (1.85, "(b) Candidate depths"),
-                 (3.65, f"(c) Reprojection in $C_{{{rec['second_view']['imid']}}}$")):
-        titles[x] = fig.text(*inch(x, top), t, va="top", fontsize=TITLE, fontweight="bold", zorder=5,
-                             bbox=dict(fc="white", ec="none", pad=1))
+    for x, t in ((0.15, f"(a)|Source observation in $C_{{{rec['source']['imid']}}}$"),
+                 (XB, "(b)|Candidate depths"), (3.65, f"(c)|Reprojection in $C_{{{rec['second_view']['imid']}}}$")):
+        titles[x] = fig.text(*inch(x, top), t.replace("|", " "), va="top", fontsize=TITLE, fontweight="bold")
     ya = top - 0.4 - s_  # top square: the RGB crop; below it the predicted depth of the same region
     ax_c = bare(ax_(0.15, ya, s_, s_))
     ax_c.imshow(crop, extent=(ox, ox + crop.shape[1], oy + crop.shape[0], oy))
     ax_c.set_title("image", pad=2)
-    for xa in (ox, ox + crop.shape[1]):  # the connector: from the box on the front photograph to the crop
-        fig.add_artist(ConnectionPatch((xa * st, (oy + crop.shape[0]) * st), (xa, oy), "data", "data", axesA=ax_t,
-                                       axesB=ax_c, color=GREY, lw=0.6, zorder=1))
+    # the connector: from the box on the front photograph to the crop's border
+    fig.canvas.draw()
+    to_fig = fig.transFigure.inverted().transform
+    a = to_fig(ax_t.transData.transform((ox * st, (oy + crop.shape[0]) * st)))
+    b = to_fig(ax_c.transData.transform((ox, oy + 0.12 * crop.shape[0])))
+    xm = b[0] - 0.09 / W  # in the left margin, clear of the heading
+    fig.add_artist(plt.Line2D([a[0], xm, xm, b[0]], [a[1], (top + 0.12) / H1, b[1], b[1]], color=GREY, lw=0.6,
+                              solid_joinstyle="round"))
     (r0, c0), (cw, ch) = arr["patch_origin_cell"], arr["patch_cell_px"]
     ra, rb = int(oy / ch), int(np.ceil((oy + crop.shape[0]) / ch))  # cells covering the RGB crop
     ca, cb_ = int(ox / cw), int(np.ceil((ox + crop.shape[1]) / cw))
@@ -302,7 +307,7 @@ def fig_pipeline(rec, arr, scene, info, out, labels):
     cb.set_label(f"[{unit}]", labelpad=1)
     cb.outline.set_linewidth(0.5)
     # (b) the patch samples behind the two hypotheses
-    ax_g = ax_(1.85, ya - 0.18 - s_ + 0.25, 1.5, 2 * s_ + 0.18 - 0.25 + 0.15)
+    ax_g = ax_(XB, ya - 0.18 - s_ + 0.25, 3.45 - XB, 2 * s_ + 0.18 - 0.25 + 0.15)
     sam = arr["samples"] * to_prior
     fm, fs, fw = np.array(rec["factor"]["modes"]) * u, *(np.array(rec["factor"][k]) for k in ("sigmas", "weights"))
     span = [*sam, *(fm * np.exp(-2.5 * fs)), *(fm * np.exp(2.5 * fs))]
@@ -321,16 +326,14 @@ def fig_pipeline(rec, arr, scene, info, out, labels):
     ax_g.plot([fm[0]] * 2, [0, 0.97 * ytop], color=DARK, ls=(0, (2, 1.5)), lw=0.7, zorder=4)
     if laser_depth(rec) is not None:  # the independent reference, on the axis
         ax_g.plot(laser_depth(rec), 0, "^", ms=5, color=DARK, clip_on=False, zorder=6)
-        ax_g.annotate("laser scan", (laser_depth(rec), 0), xytext=(20, 13), textcoords="offset points", ha="left",
-                      fontsize=ANNOT, color=DARK, arrowprops=dict(arrowstyle="-", color=DARK, lw=0.5, shrinkB=3))
     nice_ticks(ax_g, lo, hi)
     ax_g.set_yticks([])
     ax_g.spines[["top", "right", "left"]].set_visible(False)
-    ax_g.set_xlabel(f"depth [{unit}]", labelpad=1)
+    ax_g.set_xlabel(f"depth [{unit}] (log scale)", labelpad=1)
     taken = sum((curve_boxes(ax_g, xs[::6], b[::6]) for b in bumps), [])
     taken += curve_boxes(ax_g, np.full(30, fm[0]), np.linspace(0, 0.97 * ytop, 30))
     for k in (0, 1):
-        place(ax_g, comp[k][1], (fm[k], bumps[k].max()), taken,
+        place(ax_g, comp[k][1].replace(" ", "\n", 1), (fm[k], bumps[k].max()), taken,
               [(dx, dy, ha, "bottom") for dy in (3, 9) for dx, ha in ((0, "center"), (5, "left"), (-5, "right"))],
               lead=False, color=comp[k][2], fontsize=ANNOT)
     place(ax_g, "sampled depth", (fm[0], 0.97 * ytop), taken, [(-3, 0, "right", "top"), (3, 0, "left", "top")],
@@ -411,7 +414,7 @@ def fig_factor(rec, out, labels):
         am.plot(xs[seg], mix[seg], color=col, lw=LW_REF)
     nice_ticks(am, lo, hi)
     am.set_xlabel(f"landmark depth in $C_{{{rec['source']['imid']}}}$ [{unit}] (log scale)", labelpad=1)
-    tops = [au.annotate(f"{fx:.2f} m" if cx is None else f"max-mixture run {fx:.2f} m", (fx, 1),
+    tops = [au.annotate(f"Reconstructed depth: {fx:.2f} m" if cx is None else f"max-mixture run {fx:.2f} m", (fx, 1),
                         xycoords=au.get_xaxis_transform(), xytext=(0, 2), textcoords="offset points", ha="center",
                         va="bottom", color=MIX, fontsize=ANNOT)]
     if cx is not None:
@@ -446,9 +449,10 @@ def captions(rec, out, labels):
     closer = 0 if d_c < d_m else 1
     fx = f"{rec['final_depth'] * u:.2f}\\,m" if u else "the same depth"
     if runs_agree(rec):
-        runs = (f"Both runs reconstruct this landmark at {fx} to the reported precision"
-                + (f", in agreement with the laser scan." if rx is not None and abs(rx / (rec['final_depth'] * u) - 1)
-                   < 0.01 else "." if rx is None else f"; the laser scan gives {rx:.2f}\\,m."))
+        runs = (f"For this observation, both runs recover the laser-scan depth of {fx} to the reported precision."
+                if rx is not None and abs(rx / (rec['final_depth'] * u) - 1) < 0.01 else
+                f"For this observation, both runs reconstruct the landmark at {fx}"
+                + ("." if rx is None else f"; the laser scan gives {rx:.2f}\\,m."))
     elif cx is not None:
         runs = (f"The landmark ends at {fx} in the max-mixture run and at {cx:.2f}\\,m in the unimodal run"
                 + ("." if rx is None else f"; the laser scan gives {rx:.2f}\\,m."))
@@ -457,15 +461,15 @@ def captions(rec, out, labels):
     z_uni = abs(rec["unimodal_residual"])
     z_mix = abs(np.log(rec["final_depth"] / m[act]) / s[act])
     tex = rf"""% scripts/fig_method.py, run {rec['run']}, commit {rec['commit']}
-\caption{{Method overview on ETH3D \emph{{{rec['scene']}}}: (a) the source observation in $C_{{{i}}}$
-(\texttt{{{tt(rec['source']['name'])}}}), its image crop and predicted depth with the fitting patch outlined; (b) the
-two candidate depths of this observation, {name[0]} the sampled depth at the keypoint and {name[1]} the second mode
-(bars: patch samples, counts, scaled; curves: the two hypotheses with their uncertainty, equal weights; triangle: laser scan); (c) both
-hypotheses projected along the source ray into $C_{{{j}}}$ (\texttt{{{tt(rec['second_view']['name'])}}}) against the
-measured feature. {unit} In $C_{{{j}}}$, the {surf[closer]} hypothesis projects closer to the measured feature.
-{runs}}}
+\caption{{Method overview on ETH3D \emph{{{rec['scene']}}}. (a) The source observation in $C_{{{i}}}$
+(\texttt{{{tt(rec['source']['name'])}}}) and its predicted depth. (b) The grey histogram shows the predicted depths
+within the white square, and the dashed line marks the depth sampled at the keypoint; the curves are the two candidate
+depths, {name[0]} and {name[1]}, with their uncertainty (equal weights; the histogram is on its own scale), and the
+triangle marks the laser scan. (c) Both candidates projected along the source ray into $C_{{{j}}}$
+(\texttt{{{tt(rec['second_view']['name'])}}}): the {surf[closer]} hypothesis projects closer to the measured match.
+{unit} {runs}}}
 
-\caption{{(a) Factors around landmark $\ell_j$; the per-image scale $s_{{{i}}}$ is fixed during bundle adjustment and
+\caption{{(a) Factors around landmark $\ell_j$; the per-image scale $s_{{{i}}}$ is fixed during each bundle-adjustment solve and
 re-estimated between rounds. (b) The factor's likelihood of the landmark depth in $C_{{{i}}}$, on the same scale in
 both rows: the max-mixture factor takes the larger of its two weighted components, and the cost in bundle adjustment
 is the negative logarithm. At the reconstructed depth ({fx}) the landmark is {z_uni:.1f}$\sigma$ from the unimodal
