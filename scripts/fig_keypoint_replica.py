@@ -4,8 +4,9 @@ Usage (inside the container):
     python scripts/fig_keypoint_replica.py <experiment> --out <dir> [--keys scene:imid:p2d ...]
 
 One row per observation: image crop | prior depth crop | patch log-depth histogram with the fitted modes, the
-track truth, the depth map at the pixel and where each true-depth arm put the final 3D point.
-Without --keys: one sheet per scene and class, classes from the gt_maxmix run's flags.
+shared reference depth, the depth map at the pixel and where each true-depth arm put the final 3D point.
+Labels are analyze_replica.py's shared labels over every run of the scene's sparse mode.
+Without --keys: one sheet per scene and class, classes from the gt_maxmix run's labels.
 """
 
 import argparse
@@ -24,7 +25,7 @@ from PIL import Image as PILImage
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from analyze_replica import analyze_run, concat, last_global_dumps, match  # noqa: E402
+from analyze_replica import collect_runs, last_global_dumps, match, priors, shared_labels  # noqa: E402
 from table import parse_experiment  # noqa: E402
 
 ARMS = {  # stem -> (marker, colour)
@@ -71,14 +72,14 @@ def render(axes, key, parser, images, obs, idx, plot_sample):
     ax = axes[2]
     xs = list(ax.get_xlim())
 
-    z_trk = obs["gt_maxmix"]["z_trk"][idx["gt_maxmix"][key]]
-    ax.axvline(np.log(z_trk), color=GT_C, lw=2, label="truth (track)")
-    xs.append(np.log(z_trk))
+    z_ref = obs["gt_maxmix"]["z_ref"][idx["gt_maxmix"][key]]
+    ax.axvline(np.log(z_ref), color=GT_C, lw=2, label="reference")
+    xs.append(np.log(z_ref))
     # depth map at the pixel and its 3x3 min/max, as in viz_mixture_replica.py
     gt = parser.gt_depth(imid)
     H, W = gt.shape
-    u = int(np.clip(round(depth_obj.kps[p2d][0]), 0, W - 1))
-    v = int(np.clip(round(depth_obj.kps[p2d][1]), 0, H - 1))
+    u = int(np.clip(np.floor(depth_obj.kps[p2d][0]), 0, W - 1))  # COLMAP coordinates: pixel centres at +0.5
+    v = int(np.clip(np.floor(depth_obj.kps[p2d][1]), 0, H - 1))
     patch = gt[max(v - 1, 0) : v + 2, max(u - 1, 0) : u + 2]
     patch = patch[patch > 0]
     if gt[v, u] > 0:
@@ -135,15 +136,9 @@ def main():
         with open(ReplicaDataset.testsets / scene / f"{MODE}.yaml") as f:
             testsets = yaml.safe_load(f)
         run_root = ReplicaDataset.default_exp_dir / "reconstruction" / MODE / scene
-        obs = {}
-        for arm in ARMS:
-            per_set = [
-                analyze_run(run_root / str(s) / f"{arm}_r{REPEAT}", s, ims, parser, defaultdict(int))
-                for s, ims in testsets.items()
-            ]
-            per_set = [o for o in per_set if o is not None]
-            if per_set:
-                obs[arm] = concat(per_set)
+        sm = collect_runs(exp, scene, MODE, parser, ReplicaDataset, defaultdict(int), [])
+        shared = shared_labels(sm, priors(exp), parser.gt_depth)[0] if sm else {}
+        obs = {arm: shared[(arm, REPEAT)] for arm in ARMS if (arm, REPEAT) in shared}
         if "gt_unimodal" not in obs or "gt_maxmix" not in obs:
             print(f"{scene}: gt_unimodal or gt_maxmix run missing, skipped")
             continue

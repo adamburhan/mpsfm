@@ -12,6 +12,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+import cv2
 import numpy as np
 import yaml
 
@@ -24,6 +25,7 @@ LOG_THRESH = 0.05  # log-depth distance that counts as a different surface
 REPROJ_GATE = 3.0  # px; the true-pose triangulation must explain the track
 SURF_RADIUS = 3  # px; the true depth map must show the reference surface this close to the keypoint
 TRUE_PRIOR = "gtdepth"  # extractors.depth of the true-depth arms
+BOUNDARY_BINS = [0, 1, 2, 4, 8, 16, np.inf]  # px from the nearest depth discontinuity
 PAIRS = [("unimodal", "maxmix"), ("unimodal_robust", "maxmix_robust")]
 PAIRS += [("masked", "maxmix"), ("masked_robust", "maxmix_robust")]
 PAIRS += [("unimodal", "unimodal_cauchy"), ("unimodal", "unimodal_filter")]
@@ -272,8 +274,26 @@ def relabel(obs, valid, z_ref, misread):
     out = observation_flags(obs["unit"][idx], obs["prior"][idx], zr, obs["d3d_post"][idx], *mix)
     out["misread"] = np.array([misread[k] for k in keys], dtype=bool)
     out["err"] = np.abs(np.log(obs["z_est"][idx]) - np.log(zr))
-    out.update(key=keys, in_ba=obs["in_ba"][idx], unit_spread_max=obs["unit_spread_max"])
+    out.update(key=keys, in_ba=obs["in_ba"][idx], unit_spread_max=obs["unit_spread_max"], z_ref=zr)
+    out["z_est"] = obs["z_est"][idx]
     return out
+
+
+def boundary_distance(gt):
+    """Per pixel, the distance in pixels to the nearest depth discontinuity of a true depth map: two valid
+    4-neighbours more than LOG_THRESH apart in log depth (invalid depth is not a boundary)."""
+    valid = gt > 0
+    ld = np.log(np.where(valid, gt, 1.0))
+    edge = np.zeros(gt.shape, bool)
+    jx = valid[:, :-1] & valid[:, 1:] & (np.abs(np.diff(ld, axis=1)) > LOG_THRESH)
+    jy = valid[:-1] & valid[1:] & (np.abs(np.diff(ld, axis=0)) > LOG_THRESH)
+    edge[:, :-1] |= jx
+    edge[:, 1:] |= jx
+    edge[:-1] |= jy
+    edge[1:] |= jy
+    if not edge.any():
+        return np.full(gt.shape, np.inf, np.float32)
+    return cv2.distanceTransform((~edge).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
 
 
 def shared_labels(sm, prior, gt_depth):
@@ -283,7 +303,7 @@ def shared_labels(sm, prior, gt_depth):
     pix = {}
     for o in sm.values():
         pix.update(zip(o["key"], map(tuple, o["pix"])))
-    surface, nearest = {}, {}
+    surface, nearest, dist = {}, {}, {}
     for imid in sorted({k[1] for k in ref}):
         ks = [k for k in ref if k[1] == imid]
         gt, p = gt_depth(imid), np.array([pix[k] for k in ks])
@@ -292,7 +312,9 @@ def shared_labels(sm, prior, gt_depth):
         # true depth at full resolution in the containing pixel, against the pipeline's interpolated read
         h, w = gt.shape
         inb = (p[:, 0] >= 0) & (p[:, 0] < w) & (p[:, 1] >= 0) & (p[:, 1] < h)
-        nearest.update(zip(ks, np.where(inb, gt[p[:, 1].clip(0, h - 1), p[:, 0].clip(0, w - 1)], 0.0)))
+        rows, cols = p[:, 1].clip(0, h - 1), p[:, 0].clip(0, w - 1)
+        nearest.update(zip(ks, np.where(inb, gt[rows, cols], 0.0)))
+        dist.update(zip(ks, np.where(inb, boundary_distance(gt)[rows, cols], np.inf)))
     valid = {k for k, (_, agree) in ref.items() if agree and surface[k]}
     counts = {"n_keys": len(ref), "n_valid": len(valid)}
     counts["dropped_disagree"] = sum(1 for k, (_, agree) in ref.items() if not agree and surface[k])
@@ -307,7 +329,49 @@ def shared_labels(sm, prior, gt_depth):
         for (s, r), o in sm.items():
             if prior[s] == group:
                 out[(s, r)] = relabel(o, valid, z_ref, misread)
+                out[(s, r)]["boundary_dist"] = np.array([dist[k] for k in out[(s, r)]["key"]])
     return out, counts, shares, reads
+
+
+def boundary_rows(head, err, dist):
+    """Per distance bin: n, median error, share above LOG_THRESH."""
+    rows = []
+    for lo, hi in zip(BOUNDARY_BINS[:-1], BOUNDARY_BINS[1:]):
+        e = err[(dist >= lo) & ((dist < hi) | (hi == np.inf))]  # images without a boundary count as far
+        stats = [f"{np.median(e):.4f}", f"{(e > LOG_THRESH).mean():.4f}"] if len(e) else ["", ""]
+        rows.append(head + [f"{lo:g}-{hi:g}", len(e)] + stats)
+    return rows
+
+
+def collect_runs(exp, scene, mode, parser, dataset, dropped, missing):
+    """(stem, repeat) -> observations over every set of one (scene, mode) of the experiment."""
+    path = dataset.testsets / scene / f"{mode}.yaml"
+    testsets = yaml.safe_load(open(path)) if path.exists() else {}
+    runs = {}
+    for stem in [Path(c).stem for c in exp["CONFIGS"]]:
+        for r in range(exp["REPEATS"]):
+            per_set = []
+            for set_id, imids in testsets.items():
+                run_dir = dataset.default_exp_dir / "reconstruction" / mode / scene / str(set_id)
+                obs = analyze_run(run_dir / f"{stem}_r{r}", set_id, imids, parser, dropped)
+                if obs is None:
+                    missing.append((scene, mode, set_id, stem, r))
+                else:
+                    per_set.append(obs)
+            if per_set:
+                runs[(stem, r)] = concat(per_set)
+    return runs
+
+
+def priors(exp):
+    """stem -> extractors.depth of its config: the groups that share a read label."""
+    prior = {}
+    for conf in exp["CONFIGS"]:
+        depth = (yaml.safe_load(open(REPO / "configs" / f"{conf}.yaml")).get("extractors") or {}).get("depth")
+        if depth is None:
+            sys.exit(f"configs/{conf}.yaml does not set extractors.depth")
+        prior[Path(conf).stem] = depth
+    return prior
 
 
 def read_cross(keys, misread, nearest, z_ref):
@@ -351,29 +415,13 @@ def main():
     stems = [Path(c).stem for c in exp["CONFIGS"]]
     runs, missing, dropped, parsers = {}, [], defaultdict(int), {}
     for scene in exp["SCENES"]:
-        parser = parsers[scene] = ReplicaParser(scene)
+        parsers[scene] = ReplicaParser(scene)
         for mode in exp["MODES"]:
-            path = ReplicaDataset.testsets / scene / f"{mode}.yaml"
-            testsets = yaml.safe_load(open(path)) if path.exists() else {}
-            for stem in stems:
-                for r in range(exp["REPEATS"]):
-                    per_set = []
-                    for set_id, imids in testsets.items():
-                        run_dir = ReplicaDataset.default_exp_dir / "reconstruction" / mode / scene / str(set_id)
-                        obs = analyze_run(run_dir / f"{stem}_r{r}", set_id, imids, parser, dropped)
-                        if obs is None:
-                            missing.append((scene, mode, set_id, stem, r))
-                        else:
-                            per_set.append(obs)
-                    if per_set:
-                        runs[(scene, mode, stem, r)] = concat(per_set)
+            sm = collect_runs(exp, scene, mode, parsers[scene], ReplicaDataset, dropped, missing)
+            runs.update({(scene, mode, s, r): o for (s, r), o in sm.items()})
 
     # one reference and read label per keypoint, shared by the runs of a (scene, mode)
-    prior = {}
-    for conf, stem in zip(exp["CONFIGS"], stems):
-        prior[stem] = (yaml.safe_load(open(REPO / "configs" / f"{conf}.yaml")).get("extractors") or {}).get("depth")
-        if prior[stem] is None:
-            sys.exit(f"configs/{conf}.yaml does not set extractors.depth")
+    prior = priors(exp)
     groups = list(dict.fromkeys(prior.values()))
     shared, labels, reads = {}, [], []
     for scene in exp["SCENES"]:
@@ -411,6 +459,16 @@ def main():
     read_header += ["only_nearest", "neither", "nearest_invalid"]
     if reads:
         write_csv(args.out / f"{args.experiment}_reads.csv", read_header, reads)
+    boundary = []
+    for scene in exp["SCENES"]:
+        for mode in exp["MODES"]:
+            for stem in stems:
+                sel = [o for (sc, m, s, _), o in runs.items() if (sc, m, s) == (scene, mode, stem)]
+                if sel:
+                    err, dist = (np.concatenate([o[k] for o in sel]) for k in ("err", "boundary_dist"))
+                    boundary += boundary_rows([scene, mode, stem], err, dist)
+    boundary_header = ["scene", "mode", "arm", "bin", "n", "err_median", f"share_err_gt_{LOG_THRESH}"]
+    write_csv(args.out / f"{args.experiment}_boundary.csv", boundary_header, boundary)
 
     print("config mode n misread_share err_median_read_ok err_median_misread (pooled over scenes and repeats)")
     for stem in stems:

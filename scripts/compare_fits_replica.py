@@ -2,8 +2,9 @@
 
 Usage (inside the container): python scripts/compare_fits_replica.py <experiment> --out <dir>
 
-Observations, misread flags and the track truth come from gt_maxmix_r0. Each fit is redone by building the
-mapper without mapping; with the true-depth prior its modes are in metres, the unit of the truth.
+Observations come from gt_maxmix_r0, scored with the shared labels of analyze_replica.py (reference depth and
+misread over every run of the scene and mode). Each fit is redone by building the mapper without mapping; with the
+true-depth prior its modes are in metres, the unit of the reference.
 """
 
 import argparse
@@ -17,18 +18,18 @@ import yaml
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from analyze_replica import LOG_THRESH, analyze_run, concat, share, write_csv  # noqa: E402
+from analyze_replica import LOG_THRESH, collect_runs, priors, share, shared_labels, write_csv  # noqa: E402
 from table import parse_experiment  # noqa: E402
 
 FITS = ["em", "components"]
 REPEAT = 0
 
 
-def fit_flags(modes, z_trk):
+def fit_flags(modes, z_ref):
     """Per observation: the fit has two modes; the truth is within LOG_THRESH of either mode."""
     lm = np.log(modes.clip(1e-6, None))
     has_two = np.abs(lm[:, 1] - lm[:, 0]) > 1e-9
-    truth_in = np.abs(lm - np.log(z_trk)[:, None]).min(axis=1) < LOG_THRESH
+    truth_in = np.abs(lm - np.log(z_ref)[:, None]).min(axis=1) < LOG_THRESH
     return has_two, truth_in
 
 
@@ -61,16 +62,11 @@ def main():
                 continue
             with open(path) as f:
                 testsets = yaml.safe_load(f)
-            run_root = ReplicaDataset.default_exp_dir / "reconstruction" / mode / scene
-            per_set = [
-                analyze_run(run_root / str(s) / f"gt_maxmix_r{REPEAT}", s, ims, parser, defaultdict(int))
-                for s, ims in testsets.items()
-            ]
-            per_set = [o for o in per_set if o is not None]
-            if not per_set:
+            sm = collect_runs(exp, scene, mode, parser, ReplicaDataset, defaultdict(int), [])
+            if ("gt_maxmix", REPEAT) not in sm:
                 print(f"{scene} {mode}: gt_maxmix_r{REPEAT} missing, skipped")
                 continue
-            obs = concat(per_set)
+            obs = shared_labels(sm, priors(exp), parser.gt_depth)[0][("gt_maxmix", REPEAT)]
             ref_imids = sorted({i for ims in testsets.values() for i in ims})
 
             for fit in FITS:
@@ -96,7 +92,7 @@ def main():
                     if no_mask:
                         sys.exit(f"{scene} {mode}: no continuity mask for {no_mask}; components fell back to em")
                 modes = np.array([images[k[1]].depth.mixture["modes"][k[2]] for k in obs["key"]])
-                has_two, truth_in = fit_flags(modes, obs["z_trk"])
+                has_two, truth_in = fit_flags(modes, obs["z_ref"])
                 if fit == "em":
                     bad = int((has_two != obs["two_modes"]).sum())
                     if bad:
