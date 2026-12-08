@@ -12,11 +12,9 @@ other run's landmark is drawn next to the max-mixture run's.
 import argparse
 import json
 import shutil
-import textwrap
 from pathlib import Path
 
 import matplotlib
-import matplotlib.lines
 
 matplotlib.use("Agg")
 import matplotlib.patheffects as pe
@@ -28,10 +26,10 @@ from matplotlib.ticker import FormatStrFormatter, MaxNLocator, NullLocator
 from matplotlib.transforms import Bbox
 
 NEAR, FAR, MIX, DARK, GREY = "#B5541F", "#22628A", "#7B4B7F", "#1F2A33", "#6B7780"
-LIGHT, CAM, POINTS, MATCH = "#E8ECEF", "#A7B0B6", "#8A949B", "#F2C14E"
+LIGHT, CAM, POINTS, MATCH = "#E8ECEF", "#D3D8DC", "#8A949B", "#F2C14E"
 TITLE, LABEL, ANNOT = 8, 7, 6.5  # pt: panel titles, axis labels, annotations and ticks
 LW_CURVE, LW_REF, LW_HL = 1.4, 0.8, 1.2  # curves, reference lines, highlighted frames
-W, H1, H2 = 6.5, 5.0, 2.6
+W, H1, H2 = 6.5, 4.25, 2.6
 BOX = dict(fc="white", ec="none", pad=0.6, alpha=0.85)
 plt.rcParams.update({
     "font.family": "serif", "font.serif": ["CMU Serif", "DejaVu Serif"], "mathtext.fontset": "cm",
@@ -91,13 +89,6 @@ def runs_agree(rec):
     return c is not None and abs(c / (rec["final_depth"] * rec["dump_to_metres"]) - 1) < 0.01
 
 
-def support_text(rec, comp):
-    sup = rec["reference"]["supports"]
-    if isinstance(sup, int):
-        return f"laser scan supports {comp[sup][0]}"
-    return "" if sup == "no reference" else "laser scan does not single out one mode"
-
-
 def bump(x, mode, sigma, weight):
     """Weighted normal density in log depth (the factor's likelihood of one component)."""
     return weight * np.exp(-0.5 * (np.log(x / mode) / sigma) ** 2) / (sigma * np.sqrt(2 * np.pi))
@@ -141,7 +132,6 @@ def place(ax, text, xy, taken, offsets, lead=True, **kw):
         a.remove()
 
 
-R_, L_ = (7, 0, "left", "center"), (-7, 0, "right", "center")
 _DIRS = [(1, 0, "left", "center"), (-1, 0, "right", "center"), (0, 1, "center", "bottom"), (0, -1, "center", "top"),
          (0.7, 0.7, "left", "bottom"), (-0.7, 0.7, "right", "bottom"), (0.7, -0.7, "left", "top"),
          (-0.7, -0.7, "right", "top")]
@@ -194,8 +184,6 @@ def draw_graph(ax, rec, labels=True):
                 ax.plot([sq[0], p[0]], [sq[1], p[1]], color=GREY, lw=0.6, ls=":", zorder=1)
                 ax.plot(*sq, "s", ms=5, color=GREY, zorder=3)
                 ax.text(sq[0], sq[1] + 0.06, r"$s_{%d}$" % fi["imid"], color=GREY, ha="center", fontsize=LABEL)
-                ax.text(sq[0], sq[1] - 0.06, "re-estimated\nbetween rounds", color=GREY, ha="center", va="top",
-                        fontsize=ANNOT, linespacing=1.1)
         ax.plot(*cam, "o", ms=ms, mfc=LIGHT, mec=DARK, mew=0.8, zorder=4)
         if labels:
             ax.text(*cam, r"$C_{%d}$" % fi["imid"], ha="center", va="center", fontsize=LABEL, zorder=5)
@@ -223,7 +211,7 @@ def top_down(ax, scene, info):
         tri = np.array([c2[n], c2[n] + L * (f + 0.55 * r), c2[n] + L * (f - 0.55 * r)])
         style = ({"fc": DARK, "ec": DARK, "lw": 0.8} if i == info["source"] else
                  {"fill": False, "ec": GREY, "lw": LW_HL} if i == info["second"] else
-                 {"fill": False, "ec": CAM, "lw": 0.6})
+                 {"fill": False, "ec": CAM, "lw": 0.4})
         ax.add_patch(Polygon(tri, closed=True, zorder=3, **style))
         tips[i] = tri.mean(0)
     lm = (scene["landmark"] - centre) @ A.T
@@ -240,182 +228,127 @@ def top_down(ax, scene, info):
 def fig_pipeline(rec, arr, scene, info, out, labels):
     comp = components(rec, labels)
     to_prior, u, unit = units(rec)
-    i_src, i_sec = rec["source"]["imid"], rec["second_view"]["imid"]
-    small, sc = arr["src_small"], arr["sec_crop"]
-    cmp_d, rx = compare_depth(rec), laser_depth(rec)
-    shown = [(arr["p_cand"][0], comp[0][1], dict(marker="o", ms=7, mfc="none", mec=comp[0][2], mew=1.6)),
-             (arr["p_cand"][1], comp[1][1], dict(marker="D", ms=6, mfc="none", mec=comp[1][2], mew=1.6)),
-             (arr["p_match"], "measured match", dict(marker="x", ms=6, color="black", mew=1.4))]
-    two_runs = cmp_d is not None and not runs_agree(rec)
-    if two_runs and np.isfinite(arr["p_compare"]).all():
-        shown.append((arr["p_compare"], "unimodal run", dict(marker="s", ms=6, mfc="none", mec=DARK, mew=1.2)))
-    shown.append((arr["p_final"], "max-mixture run" if two_runs else "reconstructed landmark",
-                  dict(marker="o", ms=3.5, color=MIX, mew=0)))
-    laser = "" if rx is None else f", laser scan {rx:.2f} m"
-    if two_runs:
-        note = f"landmark depth: max-mixture run {rec['final_depth'] * u:.2f} m, unimodal run {cmp_d:.2f} m" + laser
-    elif cmp_d is not None:
-        note = f"landmark depth: {rec['final_depth'] * u:.2f} m (max-mixture and unimodal runs agree)" + laser
-    else:
-        note = f"final estimate: {comp[rec['active']][0]}"
-        note += f"; {support_text(rec, comp)}" if support_text(rec, comp) else ""
-    note = textwrap.fill(note, 62)
-    # zoom layout: two columns of equal height; the left width wl solves left height = right height
-    mg, cgap, sub = 0.15, 0.2, 0.55  # outer margin, column gap, the squares row's gaps and colourbar
-    aspect, ca = small.shape[1] / small.shape[0], sc.shape[0] / sc.shape[1]
-    c_left = 0.24 + 0.12 + 0.22 + 0.15 + 0.32  # (a) title, bracket, (b) title, square titles, density axis
-    c_right = 0.42 + 0.05 + 0.16 * (1 + (len(shown) > 3)) + 0.06 + 0.13 * (note.count("\n") + 1)
-    avail = W - 2 * mg - cgap
-    wl = (c_right + avail * ca - c_left + sub / 3) / (1 / aspect + 1 / 3 + ca)
-    wr, zh = avail - wl, c_left + wl / aspect + (wl - sub) / 3  # right width, zoom content height
-    dz = 0.12 + zh + 0.08 - 3.33  # the strip moves up by this much
-    fh = H1 + dz
-    fig = plt.figure(figsize=(W, fh))
+    fig = plt.figure(figsize=(W, H1))
     ax_ = lambda *b: axes_in(fig, *b)  # noqa: E731
-    inch = lambda x, y: (x / W, y / fh)  # noqa: E731
-    sax = lambda x, y, w, h: ax_(x, y + dz, w, h)  # noqa: E731
-    sinch = lambda x, y: inch(x, y + dz)  # noqa: E731
-    # overview strip
-    steps = ["(i) photographs", "(ii) matches and\npredicted depth", "(iii) bundle adjustment\nwith depth factors",
-             "(iv) sparse\nreconstruction"]
-    for x, s in zip([0.75, 2.42, 3.9, 5.55], steps):
-        fig.text(*sinch(x, 4.95), s, ha="center", va="top", fontsize=TITLE, fontweight="bold")
-    for x in (1.5, 3.2, 4.47):
-        fig.add_artist(FancyArrowPatch(sinch(x, 4.05), sinch(x + 0.15, 4.05), arrowstyle="-|>", mutation_scale=7,
-                                       color=GREY, lw=LW_REF, transform=fig.transFigure))
-    for n, (k, col) in enumerate([("thumb_4", None), ("thumb_3", None), ("thumb_second", GREY),
-                                  ("thumb_source", DARK)]):
-        h = 0.95 * scene[k].shape[0] / scene[k].shape[1]
-        bare(sax(0.08 + 0.13 * n, 4.55 - 0.11 * n - h, 0.95, h), col or "white", LW_HL if col else 0.8).imshow(
-            scene[k])
-    src, sec = scene["thumb_source"], scene["thumb_second"]
+    inch = lambda x, y: (x / W, y / H1)  # noqa: E731
+    kp, crop, (ox, oy) = arr["kp"], arr["src_crop"], arr["src_crop_origin"]
+    # overview strip: input views, matches and depth, bundle adjustment, sparse reconstruction
+    for x, t in zip([0.8, 2.42, 3.9, 5.55], ["Input views", "Matches and depth", "Bundle adjustment",
+                                            "Sparse reconstruction"]):
+        fig.text(*inch(x, H1 - 0.05), t, ha="center", va="top", fontsize=LABEL + 0.5)
+    for x in (1.48, 3.2, 4.47):
+        fig.add_artist(FancyArrowPatch(inch(x, H1 - 0.75), inch(x + 0.15, H1 - 0.75), arrowstyle="-|>",
+                                       mutation_scale=7, color=GREY, lw=LW_REF, transform=fig.transFigure))
     ids = list(scene["ids"])
-    st = src.shape[1] / scene["size"][ids.index(info["source"])][0]
+    for n, k in enumerate(("thumb_4", "thumb_3", "thumb_source")):  # the source in front
+        h = 0.95 * scene[k].shape[0] / scene[k].shape[1]
+        ax_t = bare(ax_(0.12 + 0.13 * n, H1 - 0.3 - 0.1 * n - h, 0.95, h), DARK if n == 2 else "white",
+                    LW_HL if n == 2 else 0.8)
+        ax_t.imshow(scene[k])
+    st = scene["thumb_source"].shape[1] / scene["size"][ids.index(info["source"])][0]
+    ax_t.add_patch(Rectangle((ox * st, oy * st), crop.shape[1] * st, crop.shape[0] * st, fill=False, ec="white",
+                             lw=0.9))
+    src, sec = scene["thumb_source"], scene["thumb_second"]
     st2 = sec.shape[1] / scene["size"][ids.index(info["second"])][0]
     gap = src.shape[1] // 30
     pair = np.full((max(src.shape[0], sec.shape[0]), src.shape[1] + gap + sec.shape[1], 3), 255, np.uint8)
     pair[: src.shape[0], : src.shape[1]] = src
     pair[: sec.shape[0], src.shape[1] + gap :] = sec
     h = 1.45 * pair.shape[0] / pair.shape[1]
-    ax = sax(1.7, 4.6 - h, 1.45, h)
+    ax = ax_(1.7, H1 - 0.3 - h, 1.45, h)
     ax.imshow(pair)
     ax.axis("off")
-    m = scene["matches"]
-    for a in m[np.linspace(0, len(m) - 1, min(30, len(m))).astype(int)] if len(m) else []:
+    mt = scene["matches"]
+    for a in mt[np.linspace(0, len(mt) - 1, min(30, len(mt))).astype(int)] if len(mt) else []:
         ax.plot([a[0] * st, a[2] * st2 + src.shape[1] + gap], [a[1] * st, a[3] * st2], color=MATCH, lw=0.3, alpha=0.6)
-    for x0, img, col in ((0, src, DARK), (src.shape[1] + gap, sec, GREY)):
-        ax.add_patch(Rectangle((x0, 0), img.shape[1] - 1, img.shape[0] - 1, fill=False, ec=col, lw=LW_HL))
     pd = scene["pred_depth"]
     hd = 0.62 * pd.shape[0] / pd.shape[1]
-    bare(sax(1.7, 4.5 - h - hd, 0.62, hd), DARK, LW_HL).imshow(pd, cmap="viridis")
-    fig.text(*sinch(2.4, 4.5 - h - hd / 2), "predicted depth\nof the source", va="center", fontsize=ANNOT,
-             color=GREY)
-    draw_graph(sax(3.38, 3.45, 1.04, 1.15), rec, labels=False)
-    ax4 = sax(4.65, 3.4, 1.8, 1.38)
-    lm = top_down(ax4, scene, info)
-    # connector strip from the landmark to the zoom
-    lx = fig.transFigure.inverted().transform(ax4.transData.transform(lm))[0]
-    fig.add_artist(Rectangle(sinch(0.03, 3.33), 6.44 / W, 0.03 / fh, transform=fig.transFigure, color=MIX, alpha=0.35,
-                             lw=0))
-    fig.add_artist(ConnectionPatch(lm, (lx, (3.36 + dz) / fh), "data", "figure fraction", axesA=ax4, color=MIX, lw=0.6,
-                                   alpha=0.7, shrinkA=3.5))
-    fig.add_artist(Rectangle(inch(0.03, 0.02), 6.44 / W, (3.31 + dz) / fh, transform=fig.transFigure, fill=False,
-                             ec=LIGHT, lw=1.0))
-    xl, xr, top = mg, mg + wl + cgap, 0.12 + zh
-    fig.text(*inch(xl, top), "(a) Where is the feature?", va="top", fontsize=TITLE, fontweight="bold")
-    fig.text(*inch(xr, top), "(c) Which hypothesis do the\nother views support?", va="top", fontsize=TITLE,
-             fontweight="bold")
-    kp = arr["kp"]
-    # (a) source image with the crop's box, zoom lines from the box onto a bracket over the squares row
-    cs = float(arr["src_scale"])
-    hs = wl / aspect
-    ys = top - 0.24 - hs
-    ax_s = bare(ax_(xl, ys, wl, hs), DARK, LW_HL)
-    ax_s.imshow(small)
-    ax_s.text(0.03, 0.96, f"$C_{{{i_src}}}$", transform=ax_s.transAxes, fontsize=LABEL, color="white", va="top")
-    crop, (ox, oy) = arr["src_crop"], arr["src_crop_origin"]
-    ax_s.add_patch(Rectangle((ox * cs, oy * cs), crop.shape[1] * cs, crop.shape[0] * cs, fill=False, ec="white",
-                             lw=0.9))
-    yb = ys - 0.08  # bracket
-    for xa, xf in ((ox, xl), (ox + crop.shape[1], xl + wl)):
-        fig.add_artist(ConnectionPatch((xa * cs, (oy + crop.shape[0]) * cs), (xf / W, yb / fh), "data",
-                                       "figure fraction", axesA=ax_s, color=GREY, lw=0.6))
-    fig.add_artist(matplotlib.lines.Line2D([xl / W, xl / W, (xl + wl) / W, (xl + wl) / W],
-                                           [(yb - 0.04) / fh, yb / fh, yb / fh, (yb - 0.04) / fh], color=GREY,
-                                           lw=0.6))
-    fig.text(*inch(xl, yb - 0.04), "(b) Two depth hypotheses", va="top", fontsize=TITLE, fontweight="bold")
-    # (b) three equal squares: RGB crop, predicted depth at the fit's sampling resolution, the two-mode model
-    sq = (wl - sub) / 3
-    y0 = yb - 0.04 - 0.22 - 0.15 - sq
-    ax_c = bare(ax_(xl, y0, sq, sq))
+    bare(ax_(1.7, H1 - 0.38 - h - hd, 0.62, hd)).imshow(pd, cmap="viridis")
+    draw_graph(ax_(3.38, H1 - 1.4, 1.04, 1.15), rec, labels=False)
+    top_down(ax_(4.65, H1 - 1.45, 1.8, 1.2), scene, info)
+    # lower row: (a) source observation, (b) candidate depths, (c) reprojection in the second view
+    top, s_ = H1 - 1.62, 0.9  # titles' top, square size
+    titles = {}
+    for x, t in ((0.15, "(a) Source observation"), (1.85, "(b) Candidate depths"),
+                 (3.65, f"(c) Reprojection in $C_{{{rec['second_view']['imid']}}}$")):
+        titles[x] = fig.text(*inch(x, top), t, va="top", fontsize=TITLE, fontweight="bold", zorder=5,
+                             bbox=dict(fc="white", ec="none", pad=1))
+    ya = top - 0.4 - s_  # top square: the RGB crop; below it the predicted depth of the same region
+    ax_c = bare(ax_(0.15, ya, s_, s_))
     ax_c.imshow(crop, extent=(ox, ox + crop.shape[1], oy + crop.shape[0], oy))
-    ax_c.plot(*kp, "+", color="white", ms=7, mew=1.0)
     ax_c.set_title("image", pad=2)
-    valid, disk = arr["patch_valid"], arr["patch_disk"]
+    for xa in (ox, ox + crop.shape[1]):  # the connector: from the box on the front photograph to the crop
+        fig.add_artist(ConnectionPatch((xa * st, (oy + crop.shape[0]) * st), (xa, oy), "data", "data", axesA=ax_t,
+                                       axesB=ax_c, color=GREY, lw=0.6, zorder=1))
     (r0, c0), (cw, ch) = arr["patch_origin_cell"], arr["patch_cell_px"]
-    ext = (c0 * cw, (c0 + valid.shape[1]) * cw, (r0 + valid.shape[0]) * ch, r0 * ch)
-    ax_d = bare(ax_(xl + sq + 0.08, y0, sq, sq))
-    im = ax_d.imshow(np.where(valid, arr["patch"] * to_prior, np.nan), extent=ext, interpolation="nearest",
-                     cmap="viridis")
-    for i, j in zip(*np.nonzero(~valid | ~disk)):  # hatched: invalid; veiled: valid but outside the fit's disk
-        cell = (ext[0] + j * cw, ext[3] + i * ch)
-        ax_d.add_patch(Rectangle(cell, cw, ch, fc="white", ec=GREY, lw=0, hatch="////") if not valid[i, j] else
-                       Rectangle(cell, cw, ch, fc="white", alpha=0.55, lw=0))
-    ax_d.plot(*kp, "+", color="white", ms=7, mew=1.0)
+    ra, rb = int(oy / ch), int(np.ceil((oy + crop.shape[0]) / ch))  # cells covering the RGB crop
+    ca, cb_ = int(ox / cw), int(np.ceil((ox + crop.shape[1]) / cw))
+    dcrop = scene["pred_depth"][ra:rb, ca:cb_] * to_prior
+    ax_d = bare(ax_(0.15, ya - 0.18 - s_, s_, s_))
+    im = ax_d.imshow(np.where(dcrop > 0, dcrop, np.nan), extent=(ca * cw, cb_ * cw, rb * ch, ra * ch),
+                     interpolation="nearest", cmap="viridis")
     ax_d.set_title("predicted depth", pad=2)
-    cb = fig.colorbar(im, cax=ax_(xl + 2 * sq + 0.12, y0, 0.05, sq))
+    for a in (ax_c, ax_d):  # same region in both; the fitting patch outlined, the keypoint marked
+        a.set_xlim(ox, ox + crop.shape[1])
+        a.set_ylim(oy + crop.shape[0], oy)
+        a.add_patch(Rectangle((c0 * cw, r0 * ch), arr["patch"].shape[1] * cw, arr["patch"].shape[0] * ch,
+                              fill=False, ec="white", lw=0.6))
+        a.plot(*kp, "+", color="white", ms=6, mew=0.9)
+    cb = fig.colorbar(im, cax=ax_(0.15 + s_ + 0.06, ya - 0.18 - s_, 0.05, s_))
     cb.ax.yaxis.set_major_locator(MaxNLocator(3))
     cb.ax.tick_params(width=0.5, length=2)
     cb.set_label(f"[{unit}]", labelpad=1)
     cb.outline.set_linewidth(0.5)
-    ax_g = ax_(xl + wl - sq, y0, sq, sq)  # bumps in log depth (factor's sigmas, weights), a rug of the samples
+    # (b) the patch samples behind the two hypotheses
+    ax_g = ax_(1.85, ya - 0.18 - s_ + 0.25, 1.5, 2 * s_ + 0.18 - 0.25 + 0.15)
     sam = arr["samples"] * to_prior
     fm, fs, fw = np.array(rec["factor"]["modes"]) * u, *(np.array(rec["factor"][k]) for k in ("sigmas", "weights"))
-    span = [*sam, *(fm * np.exp(-2.5 * fs)), *(fm * np.exp(2.5 * fs))] + ([rx] if rx is not None else [])
+    span = [*sam, *(fm * np.exp(-2.5 * fs)), *(fm * np.exp(2.5 * fs))]
     lo, hi = min(span) / 1.05, max(span) * 1.05
     xs = np.exp(np.linspace(np.log(lo), np.log(hi), 400))
     bumps = [bump(xs, fm[k], fs[k], fw[k]) for k in (0, 1)]
+    ytop = 1.35 * max(b.max() for b in bumps)
+    counts, edges = np.histogram(sam, bins=np.exp(np.linspace(np.log(lo), np.log(hi), 24)))
+    ax_g.stairs(counts / counts.max() * 0.85 * ytop, edges, fill=True, color="#C3CAD0", zorder=1)  # own scale
     ax_g.set_xscale("log")
     ax_g.set_xlim(lo, hi)
-    ax_g.set_ylim(0, 1.45 * max(b.max() for b in bumps))
-    ax_g.set_title("two-mode model", pad=2)
+    ax_g.set_ylim(0, ytop)
     for k in (0, 1):
-        ax_g.fill_between(xs, bumps[k], color=comp[k][2], alpha=0.18, lw=0)
-        ax_g.plot(xs, bumps[k], color=comp[k][2], lw=LW_REF)
-    ax_g.plot([fm[0]] * 2, [0, bumps[0].max()], color=DARK, ls=(0, (2, 1.5)), lw=0.6)  # the read, up to d_1's peak
-    tr = ax_g.get_xaxis_transform()
-    ax_g.vlines(sam, 0.05, 0.13, transform=tr, color=GREY, lw=0.4)
-    if rx is not None:
-        ax_g.plot(rx, 0, "^", ms=4.5, color=DARK, transform=tr, clip_on=False, zorder=5)
+        ax_g.fill_between(xs, bumps[k], color=comp[k][2], alpha=0.18, lw=0, zorder=2)
+        ax_g.plot(xs, bumps[k], color=comp[k][2], lw=LW_CURVE, zorder=3)
+    ax_g.plot([fm[0]] * 2, [0, 0.97 * ytop], color=DARK, ls=(0, (2, 1.5)), lw=0.7, zorder=4)
     nice_ticks(ax_g, lo, hi)
     ax_g.set_yticks([])
     ax_g.spines[["top", "right", "left"]].set_visible(False)
     ax_g.set_xlabel(f"depth [{unit}]", labelpad=1)
-    peaks = [ax_g.annotate(comp[k][1].replace(" ", "\n", 1), (fm[k], bumps[k].max()), xytext=(0, 2),
-                           textcoords="offset points", ha="center", va="bottom", color=comp[k][2], fontsize=ANNOT,
-                           linespacing=1) for k in (0, 1)]
-    separate(fig, [peaks[k] for k in np.argsort(fm)], xl + wl - sq - 0.05, xl + wl + 0.15)
-    taken = sum((curve_boxes(ax_g, xs[::8], b[::8]) for b in bumps), [])
-    taken += [Text.get_window_extent(a, fig.canvas.get_renderer()) for a in peaks]
-    place(ax_g, "read", (fm[0], 0.45 * ax_g.get_ylim()[1]), taken, [R_, L_, (12, 0, "left", "center"),
-                                                                   (-12, 0, "right", "center")],
-          lead=False, fontsize=ANNOT - 1, color=DARK)
-    # (c) second view: source ray and markers, the marker legend, the runs' note
-    sx0, sy0 = arr["sec_crop_origin"]
-    hv = wr * ca
-    ax_v = bare(ax_(xr, top - 0.42 - hv, wr, hv), GREY, LW_HL)
+    taken = sum((curve_boxes(ax_g, xs[::6], b[::6]) for b in bumps), [])
+    taken += curve_boxes(ax_g, np.full(30, fm[0]), np.linspace(0, 0.97 * ytop, 30))
+    for k in (0, 1):
+        place(ax_g, comp[k][1], (fm[k], bumps[k].max()), taken,
+              [(dx, dy, ha, "bottom") for dy in (3, 9) for dx, ha in ((0, "center"), (5, "left"), (-5, "right"))],
+              lead=False, color=comp[k][2], fontsize=ANNOT)
+    place(ax_g, "sampled depth", (fm[0], 0.97 * ytop), taken, [(-3, 0, "right", "top"), (3, 0, "left", "top")],
+          lead=False, fontsize=ANNOT, color=DARK)
+    # (c) the second view, sofa cropped off below the marks: ray, both candidates, the measured match
+    sc, (sx0, sy0) = arr["sec_crop"], arr["sec_crop_origin"]
+    pc, pm = arr["p_cand"], arr["p_match"]
+    y_low = min(sy0 + sc.shape[0], max(pc[:, 1].max(), pm[1]) + 0.3 * sc.shape[0])
+    wv = 2.75
+    hv = wv * (y_low - sy0) / sc.shape[1]
+    ax_v = bare(ax_(3.65, top - 0.27 - hv, wv, hv), GREY, LW_HL)
     ax_v.imshow(sc, extent=(sx0, sx0 + sc.shape[1], sy0 + sc.shape[0], sy0))
-    ax_v.plot(*np.atleast_2d(arr["epipolar"]).T, color="white", lw=0.7,
-              path_effects=[pe.Stroke(linewidth=1.7, foreground=DARK), pe.Normal()])
+    ax_v.plot(*np.atleast_2d(arr["epipolar"]).T, color="white", lw=0.5, alpha=0.9,
+              path_effects=[pe.Stroke(linewidth=1.1, foreground=GREY, alpha=0.8), pe.Normal()])
     ax_v.set_xlim(sx0, sx0 + sc.shape[1])
-    ax_v.set_ylim(sy0 + sc.shape[0], sy0)
+    ax_v.set_ylim(y_low, sy0)
+    shown = [(pm, "measured match", dict(marker="x", ms=6, color="black", mew=1.4)),
+             (pc[1], comp[1][1], dict(marker="D", ms=6, mfc="none", mec=comp[1][2], mew=1.6)),
+             (pc[0], comp[0][1], dict(marker="o", ms=7, mfc="none", mec=comp[0][2], mew=1.6))]
     for q, _, style in shown:
         ax_v.plot(*q, ls="", **style)
-    ax_v.text(0.03, 0.96, f"$C_{{{i_sec}}}$", transform=ax_v.transAxes, fontsize=LABEL, color="white", va="top")
-    ax_v.legend([plt.Line2D([], [], ls="", **st) for *_, st in shown], [t for _, t, _ in shown], loc="upper center",
-                bbox_to_anchor=(0.5, -0.01), ncol=3, frameon=False, handletextpad=0.1, columnspacing=0.8,
-                labelspacing=0.3, borderaxespad=0.2, fontsize=ANNOT)
-    fig.text(*inch(xr + wr / 2, 0.12), note, ha="center", va="bottom", fontsize=ANNOT, linespacing=1.1)
+    ax_v.legend([plt.Line2D([], [], ls="", **st_) for *_, st_ in shown], [t for _, t, _ in shown], loc="upper center",
+                bbox_to_anchor=(0.5, -0.01), ncol=3, frameon=False, handletextpad=0.1, columnspacing=1.0,
+                borderaxespad=0.2, fontsize=ANNOT)
     for e in ("pdf", "png"):
         fig.savefig(out / f"fig_pipeline.{e}", dpi=300)
     plt.close(fig)
@@ -425,7 +358,7 @@ def fig_factor(rec, out, labels):
     comp = components(rec, labels)
     fig = plt.figure(figsize=(W, H2))
     draw_graph(axes_in(fig, 0.05, 0.5, 2.9, 1.82), rec)
-    fig.text(0.1 / W, 2.5 / H2, "(a) factors around one landmark", va="top", fontsize=TITLE, fontweight="bold")
+    fig.text(0.1 / W, 2.5 / H2, "(a) Factors around one landmark", va="top", fontsize=TITLE, fontweight="bold")
     hs = [plt.Line2D([], [], marker="o", ls="", ms=8, mfc=LIGHT, mec=DARK),
           plt.Line2D([], [], marker="o", ls="", ms=3.5, color=DARK),
           plt.Line2D([], [], marker="o", ls="", ms=4.5, mfc="white", mec=GREY),
@@ -433,28 +366,31 @@ def fig_factor(rec, out, labels):
            plt.Line2D([], [], marker="o", ls="", ms=4.5, mfc="white", mec=MIX, mew=0.9)),
           plt.Line2D([], [], marker="s", ls="", ms=5, color=GREY)]
     fig.legend(hs, ["variable", "reprojection factor", "depth factor", "max-mixture depth factor",
-                    "per-image scale, fixed in BA"], loc="lower left", bbox_to_anchor=(0.05 / W, 0.0), ncol=2,
+                    "per-image scale"], loc="lower left", bbox_to_anchor=(0.05 / W, 0.0), ncol=2,
                frameon=False, handletextpad=0.2, columnspacing=1.2, labelspacing=0.3)
-    # (b) the depth factor as a likelihood over the landmark depth: unimodal row above, max-mixture row below
+    # (b) the factor's likelihood of the landmark depth, one scale for both rows
     _, u, unit = units(rec)
     m, w, s = (np.array(rec["factor"][k]) for k in ("modes", "weights", "sigmas"))
-    fx, rx = rec["final_depth"] * u, laser_depth(rec)
+    fx = rec["final_depth"] * u
     cx = compare_depth(rec) if not runs_agree(rec) else None
-    span = [*(m * u * np.exp(-2.5 * s)), *(m * u * np.exp(2.5 * s)), fx] + [d for d in (cx, rx) if d is not None]
+    span = [*(m * u * np.exp(-2.5 * s)), *(m * u * np.exp(2.5 * s)), fx] + ([cx] if cx is not None else [])
     lo, hi = min(span) / 1.05, max(span) * 1.05
-    xs = np.exp(np.linspace(np.log(lo), np.log(hi), 600))
-    uni = bump(xs, rec["read"] * u, rec["read_sigma"], 1.0)
-    mix = [bump(xs, m[k] * u, s[k], w[k]) for k in (0, 1)]
-    act = rec["active"]
-    rows = {"unimodal": axes_in(fig, 4.15, 1.3, 2.2, 0.62), "max-mixture": axes_in(fig, 4.15, 0.55, 2.2, 0.62)}
-    ytop = 1.6 * max(uni.max(), *(b.max() for b in mix))
+    xs = np.exp(np.linspace(np.log(lo), np.log(hi), 800))
+    z = np.log(xs / u)
+    uni = np.exp(-0.5 * ((z - np.log(rec["read"])) / rec["read_sigma"]) ** 2) / rec["read_sigma"]
+    parts = w[:, None] / s[:, None] * np.exp(-0.5 * ((z[None] - np.log(m)[:, None]) / s[:, None]) ** 2)
+    k_act = parts.argmax(0)
+    mix = parts.max(0)  # the max-mixture factor takes the larger weighted component
+    ytop = 1.3 * max(uni.max(), mix.max())
+    rows = {"unimodal": axes_in(fig, 4.2, 1.3, 2.15, 0.6), "max-mixture": axes_in(fig, 4.2, 0.55, 2.15, 0.6)}
     for name, ax in rows.items():
         ax.set_xscale("log")
         ax.set_xlim(lo, hi)
         ax.set_ylim(0, ytop)
         ax.set_yticks([])
-        ax.spines[["top", "right", "left"]].set_visible(False)
-        ax.text(-0.04, 0.3, name, transform=ax.transAxes, ha="right", va="center", fontsize=LABEL,
+        ax.set_ylabel("likelihood", labelpad=2)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.text(-0.12, 0.5, name, transform=ax.transAxes, ha="right", va="center", fontsize=LABEL,
                 color=MIX if name == "max-mixture" else DARK)
         ax.axvline(fx, color=MIX, lw=LW_REF)
         if cx is not None:
@@ -463,43 +399,27 @@ def fig_factor(rec, out, labels):
     au.fill_between(xs, uni, color=LIGHT, lw=0)
     au.plot(xs, uni, color=DARK, lw=LW_REF)
     au.tick_params(axis="x", which="both", bottom=False, labelbottom=False)
-    for k in (0, 1):
-        am.fill_between(xs, mix[k], color=comp[k][2], alpha=0.18, lw=0)
-        am.plot(xs, mix[k], color=comp[k][2], lw=LW_REF)
+    for seg in np.split(np.arange(len(xs)), np.flatnonzero(np.diff(k_act)) + 1):
+        col = comp[k_act[seg[0]]][2]
+        am.fill_between(xs[seg], mix[seg], color=col, alpha=0.18, lw=0)
+        am.plot(xs[seg], mix[seg], color=col, lw=LW_REF)
     nice_ticks(am, lo, hi)
-    am.set_xlabel(f"landmark depth in $C_{{{rec['source']['imid']}}}$ [{unit}]", labelpad=1)
-    if rx is not None:  # triangle on the axis, its name between the axis and the tick labels
-        am.plot(rx, 0, "^", ms=5, color=DARK, transform=am.get_xaxis_transform(), clip_on=False, zorder=5)
-        am.annotate("laser scan", (rx, 0), xycoords=am.get_xaxis_transform(), xytext=(0, -3),
-                    textcoords="offset points", ha="center", va="top", fontsize=ANNOT)
-        am.tick_params(axis="x", direction="in", pad=11)
-    tops = [au.annotate("max-mixture run" if cx is not None else "reconstructed landmark", (fx, 1),
+    am.set_xlabel(f"landmark depth in $C_{{{rec['source']['imid']}}}$ [{unit}] (log scale)", labelpad=1)
+    tops = [au.annotate(f"{fx:.2f} m" if cx is None else f"max-mixture run {fx:.2f} m", (fx, 1),
                         xycoords=au.get_xaxis_transform(), xytext=(0, 2), textcoords="offset points", ha="center",
                         va="bottom", color=MIX, fontsize=ANNOT)]
     if cx is not None:
-        tops.append(au.annotate("unimodal run", (cx, 1), xycoords=au.get_xaxis_transform(), xytext=(0, 2),
+        tops.append(au.annotate(f"unimodal run {cx:.2f} m", (cx, 1), xycoords=au.get_xaxis_transform(), xytext=(0, 2),
                                 textcoords="offset points", ha="center", va="bottom", color=GREY, fontsize=ANNOT))
     separate(fig, [a for _, a in sorted(zip([fx, cx], tops), key=lambda t: t[0])], 3.4, 6.45)
-    lines = [fx] + ([cx] if cx is not None else [])
-    # bump names and the distance of the landmark from each factor, beside the line, off the bumps
-    taken_m = sum((curve_boxes(am, xs[::6], b[::6]) for b in mix), [])
-    taken_m += sum((curve_boxes(am, np.full(30, v), np.linspace(0, ytop, 30)) for v in lines), [])
-    for k in (0, 1):
-        place(am, comp[k][1], (m[k] * u, mix[k].max()), taken_m,
-              [(dx, dy, ha, "bottom") for dy in (4, 10) for dx, ha in ((0, "center"), (5, "left"), (-5, "right"))],
+    taken = curve_boxes(am, xs[::6], mix[::6]) + sum(
+        (curve_boxes(am, np.full(30, v), np.linspace(0, ytop, 30)) for v in [fx] + ([cx] if cx else [])), [])
+    for k in (0, 1):  # bump names above their peaks, off the line
+        place(am, comp[k][1], (m[k] * u, parts[k].max()), taken,
+              [(dx, dy, ha, "bottom") for dy in (3, 9) for dx, ha in ((0, "center"), (5, "left"), (-5, "right"))],
               lead=False, color=comp[k][2], fontsize=ANNOT)
-
-    def beside(ax, text, mode, taken, col):  # at the top of the row beside the line, away from the bump if room
-        first = [(-5, -3, "right", "top"), (5, -3, "left", "top")][:: 1 if mode > fx else -1]
-        place(ax, text, (fx, ytop), taken, first + [(o[0], o[1] - dy, o[2], o[3]) for dy in (8, 16) for o in first],
-              lead=False, fontsize=ANNOT, color=col)
-
-    z_mix = abs(np.log(rec["final_depth"] / m[act]) / s[act])
-    beside(am, f"{z_mix:.1f}$\\sigma$ from {comp[act][0]}", m[act] * u, taken_m, MIX)
-    taken_u = curve_boxes(au, xs[::6], uni[::6]) + sum(
-        (curve_boxes(au, np.full(30, v), np.linspace(0, ytop, 30)) for v in lines), [])
-    beside(au, f"{abs(rec['unimodal_residual']):.1f}$\\sigma$ from the read", rec["read"] * u, taken_u, DARK)
-    fig.text(3.35 / W, 2.5 / H2, "(b) depth factor of this observation", va="top", fontsize=TITLE, fontweight="bold")
+    fig.text(3.35 / W, 2.5 / H2, f"(b) Depth factor in $C_{{{rec['source']['imid']}}}$", va="top", fontsize=TITLE,
+             fontweight="bold")
     for e in ("pdf", "png"):
         fig.savefig(out / f"fig_factor.{e}", dpi=300)
     plt.close(fig)
@@ -514,35 +434,36 @@ def captions(rec, out, labels):
     unit = ("Depths are predicted depth times the per-image scale, in metres of the laser scan." if u else
             "Depths are predicted depth times the per-image scale, in bundle-adjustment units (no laser scan).")
     rx, cx = laser_depth(rec), compare_depth(rec)
-    laser = "" if rx is None else f" (laser scan {rx:.2f}\\,m)"
-    z_uni = abs(rec["unimodal_residual"])
     m, s = np.array(rec["factor"]["modes"]), np.array(rec["factor"]["sigmas"])
-    z_mix = abs(np.log(rec["final_depth"] / m[act]) / s[act])
-    at = f"{rec['final_depth'] * u:.2f}\\,m" if u else "the reconstructed depth"
+    surf = {k: labels[k] if labels else comp[k][0] for k in (0, 1)}
+    d_c, d_m = (np.linalg.norm(arr_k - rec["_p_match"]) for arr_k in rec["_p_cand"])
+    closer = 0 if d_c < d_m else 1
+    fx = f"{rec['final_depth'] * u:.2f}\\,m" if u else "the same depth"
     if runs_agree(rec):
-        runs = (f" The landmark is constrained by {len(rec['track'])} views and ends at {at} in both the max-mixture "
-                f"and the unimodal run{laser}; what changes is the cost of this depth observation there: "
-                f"{0.5 * z_uni**2:.0f} with the unimodal factor, {0.5 * z_mix**2:.1f} with the max-mixture factor.")
+        runs = (f"Both runs reconstruct this landmark at {fx} to the reported precision"
+                + (f", in agreement with the laser scan." if rx is not None and abs(rx / (rec['final_depth'] * u) - 1)
+                   < 0.01 else "." if rx is None else f"; the laser scan gives {rx:.2f}\\,m."))
     elif cx is not None:
-        runs = (f" The landmark ends at {at} in the max-mixture run and at {cx:.2f}\\,m in the unimodal run{laser}; "
-                f"at {at} the depth observation costs {0.5 * z_uni**2:.0f} with the unimodal factor and "
-                f"{0.5 * z_mix**2:.1f} with the max-mixture factor.")
+        runs = (f"The landmark ends at {fx} in the max-mixture run and at {cx:.2f}\\,m in the unimodal run"
+                + ("." if rx is None else f"; the laser scan gives {rx:.2f}\\,m."))
     else:
-        runs = f" The max-mixture run ends at {at} on {comp[act][0]}{laser}."
+        runs = f"The max-mixture run reconstructs this landmark at {fx}."
+    z_uni = abs(rec["unimodal_residual"])
+    z_mix = abs(np.log(rec["final_depth"] / m[act]) / s[act])
     tex = rf"""% scripts/fig_method.py, run {rec['run']}, commit {rec['commit']}
-\caption{{Method overview on ETH3D \emph{{{rec['scene']}}}: photographs, matches and predicted depth, bundle adjustment
-with depth factors, and the reconstruction from above. (a) The keypoint in $C_{{{i}}}$
-(\texttt{{{tt(rec['source']['name'])}}}); (b) its image patch, the predicted depth, and the two-mode depth model of this observation: {name[0]} is the read at
-the keypoint (dashed), {name[1]} the second mode; component widths combine the spread of the patch samples (grey
-ticks) and the predicted depth uncertainty, weights are equal; (c) two-view geometry in $C_{{{j}}}$
-(\texttt{{{tt(rec['second_view']['name'])}}}): both hypotheses projected along the source ray against the measured
-match and the reconstructed landmark. Rust marks the nearer hypothesis, blue the farther. {unit}{runs}}}
+\caption{{Method overview on ETH3D \emph{{{rec['scene']}}}: (a) the source observation in $C_{{{i}}}$
+(\texttt{{{tt(rec['source']['name'])}}}), its image crop and predicted depth with the fitting patch outlined; (b) the
+two candidate depths of this observation, {name[0]} the sampled depth at the keypoint and {name[1]} the second mode
+(bars: patch samples, counts, scaled; curves: the two hypotheses with their uncertainty, equal weights); (c) both
+hypotheses projected along the source ray into $C_{{{j}}}$ (\texttt{{{tt(rec['second_view']['name'])}}}) against the
+measured feature. {unit} In $C_{{{j}}}$, the {surf[closer]} hypothesis projects closer to the measured feature.
+{runs}}}
 
-\caption{{(a) Factors around $\ell_j$ in the last global bundle adjustment; the per-image scale $s_{{{i}}}$ is fixed
-during bundle adjustment and re-estimated between rounds. (b) The depth factor of this observation as a likelihood
-over the landmark depth in $C_{{{i}}}$, unimodal above and max-mixture below; its cost is the negative logarithm, and
-bundle adjustment uses the component nearest the landmark. At the reconstructed landmark the unimodal factor is
-{z_uni:.1f}$\sigma$ from the read, the max-mixture factor {z_mix:.1f}$\sigma$ from {comp[act][0]}. {unit}{runs}}}
+\caption{{(a) Factors around landmark $\ell_j$; the per-image scale $s_{{{i}}}$ is fixed during bundle adjustment and
+re-estimated between rounds. (b) The factor's likelihood of the landmark depth in $C_{{{i}}}$, on the same scale in
+both rows: the max-mixture factor takes the larger of its two weighted components, and the cost in bundle adjustment
+is the negative logarithm. At the reconstructed depth ({fx}) the landmark is {z_uni:.1f}$\sigma$ from the unimodal
+read and {z_mix:.1f}$\sigma$ from {comp[act][0]}, each in units of its own component's $\sigma$. {unit}}}
 """
     (out / "captions.tex").write_text(tex)
 
@@ -561,7 +482,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     fig_pipeline(rec, arr, scene, info, args.out, args.labels)
     fig_factor(rec, args.out, args.labels)
-    captions(rec, args.out, args.labels)
+    captions({**rec, "_p_cand": arr["p_cand"], "_p_match": arr["p_match"]}, args.out, args.labels)
     shutil.copy(args.bundle / "record.json", args.out / "record.json")
 
 
