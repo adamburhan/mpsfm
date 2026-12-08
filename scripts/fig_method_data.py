@@ -2,6 +2,7 @@
 
 Usage (inside the container, CPU):
     python scripts/fig_method_data.py --run <run dir> --out <bundle dir> [--key <imid>:<p2d> ...] [--top 8]
+        [--compare <run dir of another arm on the same test set>]
 
 Candidates: keypoints whose last global BA used a two-mode depth factor, with a 3D point of track length >= 3. For
 each, the second view is the valid track image where the two candidate depths, back-projected along the source ray,
@@ -57,6 +58,7 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--key", nargs="+", help="<imid>:<p2d> ...; default the top candidates")
     ap.add_argument("--top", type=int, default=8)
+    ap.add_argument("--compare", type=Path, help="run of another arm (no dumps needed): the same keypoint's landmark")
     args = ap.parse_args()
     mode, scene, set_id = args.run.parts[-4], args.run.parts[-3], int(args.run.parts[-2])
     stem = args.run.name.rsplit("_r", 1)[0]
@@ -67,6 +69,7 @@ def main():
 
     from mpsfm.data_proc.eth3d import ETH3DDataset, ETH3DParser
     from mpsfm.sfm.mapper import MpsfmMapper
+    from mpsfm.sfm.scene.image.mixture import fit_mixture, fit_mixture_components
     from mpsfm.utils.tools import load_cfg
     from mpsfm.vars import gvars
 
@@ -98,6 +101,56 @@ def main():
         cnt = g["count"][max(v - SURF_RADIUS, 0) : v + SURF_RADIUS + 1, max(u - SURF_RADIUS, 0) : u + SURF_RADIUS + 1]
         d = g["depth"][max(v - SURF_RADIUS, 0) : v + SURF_RADIUS + 1, max(u - SURF_RADIUS, 0) : u + SURF_RADIUS + 1]
         return d[cnt > 0]
+
+    def model_to_metres(model, im):
+        """Median laser / model depth over the image's keypoints that have a 3D point and a reference."""
+        P = im.cam_from_world.matrix()
+        r = [np.median(w) / (P[:, :3] @ model.points3D[p.point3D_id].xyz + P[:, 3])[2]
+             for p in im.points2D if p.has_point3D() for w in [ref_window(im.name, np.array(p.xy))] if len(w)]
+        return float(np.median(r)) if r else None
+
+    def fit_sigmas(depth, p2d):
+        """Fitted sigmas at one keypoint through the run's own fit, without and with the calibrated variance."""
+        c, kps = depth.conf, depth.kps[p2d : p2d + 1]
+        kps_scaled = kps * np.array([depth.camera.sx, depth.camera.sy])
+        common = dict(radius=c.mixture_radius, wmin=c.mixture_wmin, sig_floor=c.mixture_sig_floor,
+                      sep_min=c.mixture_sep_min, uniform_weights=c.mixture_uniform_weights)
+        cont = getattr(depth, "continuity_mask", None)
+
+        def run(unc):
+            if c.mixture_method == "components" and cont is not None:
+                return fit_mixture_components(depth.data_prior, unc, depth.valid, cont, kps_scaled,
+                                              depth.data_prior_at_kps(kps), np.ones(1, bool),
+                                              contour_dilation=c.mixture_contour_dilation, **common)[2][0]
+            return fit_mixture(depth.data_prior, unc, depth.valid, kps_scaled, depth.data_prior_at_kps(kps),
+                               np.ones(1, bool), em_iters=c.mixture_em_iters, **common)[2][0]
+
+        return run(np.zeros_like(depth.uncertainty)), run(depth.uncertainty)
+
+    crec = pycolmap.Reconstruction(args.compare / "sparse" / "0") if args.compare else None
+    cprov = (yaml.safe_load(open(args.compare / "results" / "provenance.yaml")) or {}) if args.compare else {}
+
+    def compare_at(name, p2d, second):
+        """The same keypoint in the compare model: landmark depth in the source camera, track, projection."""
+        if crec is None:
+            return None, np.full(2, np.nan)
+        by_name = {im.name: im for im in crec.images.values()}
+        out = {"run": str(args.compare), "commit": cprov.get("mpsfm_commit"), "command": cprov.get("command"),
+               "registered": name in by_name, "has_point": False}
+        im = by_name.get(name)
+        if im is None or not im.points2D[p2d].has_point3D():
+            return out, np.full(2, np.nan)
+        pid = im.points2D[p2d].point3D_id
+        X, P = crec.points3D[pid].xyz, im.cam_from_world.matrix()
+        z, to_m = float((P[:, :3] @ X + P[:, 3])[2]), model_to_metres(crec, im)
+        out.update(has_point=True, point3D_id=int(pid), depth_model=z, model_to_metres=to_m,
+                   depth_m=None if to_m is None else z * to_m,
+                   track=[crec.images[el.image_id].name for el in crec.points3D[pid].track.elements])
+        sec = by_name.get(second)
+        if sec is None:
+            return out, np.full(2, np.nan)
+        Ps = sec.cam_from_world.matrix()
+        return out, project(crec.cameras[sec.camera_id].calibration_matrix(), Ps[:, :3], Ps[:, 3], X)
 
     cands, units = [], {}
     for imid in reg:
@@ -228,7 +281,8 @@ def main():
         src = image(imid)
         x0 = int(np.clip(np.floor(xy[0]) - CROP // 2, 0, src.shape[1] - CROP))
         y0 = int(np.clip(np.floor(xy[1]) - CROP // 2, 0, src.shape[0] - CROP))
-        pts = np.vstack([p_cand, p_final, p_match])
+        comp, p_compare = compare_at(rec.images[imid].name, p2d, rec.images[j].name)
+        pts = np.vstack([p_cand, p_final, p_match] + [p_compare] * bool(np.isfinite(p_compare).all()))
         sec = image(j)
         lo, hi = pts.min(0) - SEC_MARGIN, pts.max(0) + SEC_MARGIN
         cw = min(max(SEC_CROP[0], hi[0] - lo[0], (hi[1] - lo[1]) * 4 / 3), sec.shape[1], sec.shape[0] * 4 / 3)
@@ -239,6 +293,7 @@ def main():
         src_small, s_src = resized(src, THUMB)
         sec_small, s_sec = resized(sec, THUMB)
         fit = depth.mixture
+        spread, total = fit_sigmas(depth, p2d)  # total should equal the run's fitted sigmas
         sigma_uni = float(np.sqrt(d["variances"][r]) / d["obs_depths"][r])
         cams3 = [imid, j] + [jj for jj, _ in track if jj not in (imid, j) and jj in cam][:1]
         factors = []
@@ -258,7 +313,9 @@ def main():
             "track": [{"imid": jj, "name": rec.images[jj].name, "p2d": kk, "xy": list(rec.images[jj].points2D[kk].xy)}
                       for jj, kk in track],
             "second_view": {"imid": j, "name": rec.images[j].name},
-            "fitted": {k: fit[k][p2d].tolist() for k in ("modes", "weights", "sigmas")},  # prior units (metres)
+            "fitted": {**{k: fit[k][p2d].tolist() for k in ("modes", "weights", "sigmas")},  # prior units (metres)
+                       "sigma_spread": spread.tolist(), "sigma_calibrated": np.sqrt(np.clip(total**2 - spread**2, 0, None)).tolist(),
+                       "sigma_refit_error": float(np.abs(total - fit["sigmas"][p2d]).max())},
             "factor": {"modes": m.tolist(), "weights": d["mode_weights"][r].tolist(),
                        "sigmas": d["mode_sigmas"][r].tolist()},  # BA units, after the sigma override
             "read": float(d["obs_depths"][r]), "read_sigma": sigma_uni,
@@ -270,6 +327,7 @@ def main():
             "unimodal_residual": float((np.log(d["d3d_post"][r]) - np.log(d["obs_depths"][r])) / sigma_uni),
             "reference": {"depths_m": ref_window(rec.images[imid].name, xy).tolist(), "supports": c["support"]},
             "separation_px": c["separation_px"], "reproj_err_px": c["reproj_err_px"], "factors": factors,
+            "compare": comp,
         }
         bdir = args.out / f"{imid}_{p2d}"
         bdir.mkdir(parents=True, exist_ok=True)
@@ -282,7 +340,7 @@ def main():
             src_crop=src[y0 : y0 + CROP, x0 : x0 + CROP], src_crop_origin=np.array([x0, y0]),
             src_small=src_small, src_scale=s_src, sec_small=sec_small, sec_scale=s_sec,
             sec_crop=sec_crop, sec_crop_origin=np.array([sx0, sy0]),
-            p_cand=p_cand, p_final=p_final, p_match=p_match, epipolar=epi, kp=xy,
+            p_cand=p_cand, p_final=p_final, p_match=p_match, p_compare=p_compare, epipolar=epi, kp=xy,
         )
         sheet.append((c, src[y0 : y0 + CROP, x0 : x0 + CROP], xy - [x0, y0],
                       sec_crop, np.vstack([p_cand, p_match]) - [sx0, sy0]))
