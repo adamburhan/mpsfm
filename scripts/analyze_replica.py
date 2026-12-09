@@ -26,6 +26,7 @@ REPROJ_GATE = 3.0  # px; the true-pose triangulation must explain the track
 SURF_RADIUS = 3  # px; the true depth map must show the reference surface this close to the keypoint
 TRUE_PRIOR = "gtdepth"  # extractors.depth of the true-depth arms
 BOUNDARY_BINS = [0, 1, 2, 4, 8, 16, np.inf]  # px from the nearest depth discontinuity
+TRI_BINS = [0, 1, 2, 4, 8, 16, np.inf]  # degrees, widest triangulation angle of the track
 PAIRS = [("unimodal", "maxmix"), ("unimodal_robust", "maxmix_robust")]
 PAIRS += [("masked", "maxmix"), ("masked_robust", "maxmix_robust")]
 PAIRS += [("unimodal", "unimodal_cauchy"), ("unimodal", "unimodal_filter")]
@@ -60,6 +61,15 @@ def triangulate(obs, projs):
             return X, np.inf
         errs.append(np.hypot(p[0] / p[2] - x, p[1] / p[2] - y))
     return X, float(np.mean(errs))
+
+
+def tri_angle(X, centres):
+    """Widest angle in degrees at X between the rays to the camera centres; 0 with fewer than two."""
+    if len(centres) < 2:
+        return 0.0
+    rays = np.asarray(centres, float) - X
+    rays /= np.linalg.norm(rays, axis=1, keepdims=True)
+    return float(np.degrees(np.arccos(np.clip(rays @ rays.T, -1.0, 1.0)).max()))
 
 
 # --- numeric core: pure functions of arrays ---
@@ -176,7 +186,7 @@ def analyze_run(run_dir, set_id, set_imids, parser, dropped):
             continue
         d = dumps[imid]
         R, t = w2c[imid][:, :3], w2c[imid][:, 3]
-        keep, z_est, z_trk = [], [], []
+        keep, z_est, z_trk, tri = [], [], [], []
         for r, pid in enumerate(d["p3Ds"].astype(int).tolist()):
             if pid not in rec.points3D:
                 dropped["not in model"] += 1
@@ -191,20 +201,24 @@ def analyze_run(run_dir, set_id, set_imids, parser, dropped):
                     for el in rec.points3D[pid].track.elements
                     if el.image_id in proj
                 ]
-                tracks[pid] = triangulate(*zip(*obs)) if len(obs) >= 2 else (None, np.inf)
-            X, reproj = tracks[pid]
+                X, reproj = triangulate(*zip(*obs)) if len(obs) >= 2 else (None, np.inf)
+                ims = [el.image_id for el in rec.points3D[pid].track.elements if el.image_id in proj]
+                centres = [-w2c[i][:, :3].T @ w2c[i][:, 3] for i in ims]  # true camera centres
+                tracks[pid] = (X, reproj, tri_angle(X, centres) if X is not None else 0.0)
+            X, reproj, angle = tracks[pid]
             zt = (R @ X + t)[2] if reproj <= REPROJ_GATE else -1.0
             keep.append(r)
             z_est.append(z)
             z_trk.append(zt)
+            tri.append(angle)
         if not keep:
             continue
-        keep, z_est, z_trk = np.array(keep), np.array(z_est), np.array(z_trk)
+        keep, z_est, z_trk, tri = np.array(keep), np.array(z_est), np.array(z_trk), np.array(tri)
         c, spread = unit_factor(z_est, d["d3d_post"][keep])  # from every row in the model, before the gate
         spreads.append(spread)
         ok = z_trk > 0
         dropped["track gate"] += int((~ok).sum())
-        keep, z_est, z_trk = keep[ok], z_est[ok], z_trk[ok]
+        keep, z_est, z_trk, tri = keep[ok], z_est[ok], z_trk[ok], tri[ok]
         mix = [d[k][keep] for k in ("modes", "mode_sigmas", "mode_weights")] if "modes" in d else [None] * 3
         if str(d["depth_factor"]) != "maxmix":
             mix[1:] = [None, None]  # no mode selection in the factor: the modes are only a flag
@@ -214,6 +228,7 @@ def analyze_run(run_dir, set_id, set_imids, parser, dropped):
         cols["err"].append(np.abs(np.log(z_est) - np.log(z_trk)))
         cols["z_est"].append(z_est)
         cols["z_trk"].append(z_trk)
+        cols["tri_angle"].append(tri)
         cols["in_ba"].append(d["in_ba"][keep].astype(bool))
         cols["key"] += [(set_id, imid, int(p)) for p in d["p2Ds"][keep]]
         # inputs of the shared labels; kps are COLMAP coordinates (hloc + 0.5), so floor is the pixel containing them
@@ -276,6 +291,7 @@ def relabel(obs, valid, z_ref, misread):
     out["err"] = np.abs(np.log(obs["z_est"][idx]) - np.log(zr))
     out.update(key=keys, in_ba=obs["in_ba"][idx], unit_spread_max=obs["unit_spread_max"], z_ref=zr)
     out["z_est"] = obs["z_est"][idx]
+    out["tri_angle"] = obs["tri_angle"][idx]
     return out
 
 
@@ -340,6 +356,24 @@ def boundary_rows(head, err, dist):
         e = err[(dist >= lo) & ((dist < hi) | (hi == np.inf))]  # images without a boundary count as far
         stats = [f"{np.median(e):.4f}", f"{(e > LOG_THRESH).mean():.4f}"] if len(e) else ["", ""]
         rows.append(head + [f"{lo:g}-{hi:g}", len(e)] + stats)
+    return rows
+
+
+def evidence_rows(head, a, b):
+    """Per triangulation-angle bin of a's misread keypoints: n, median errors of a and b, share where b
+    improves, share where b selects the right mode; a = unimodal run, b = two-mode run."""
+    ia, ib = match(a["key"], b["key"])
+    m = a["misread"][ia]
+    ia, ib = ia[m], ib[m]
+    angle = a["tri_angle"][ia]
+    rows = []
+    for lo, hi in zip(TRI_BINS[:-1], TRI_BINS[1:]):
+        sel = (angle >= lo) & ((angle < hi) | (hi == np.inf))
+        ea, eb = a["err"][ia[sel]], b["err"][ib[sel]]
+        stats = [f"{np.median(ea):.4f}", f"{np.median(eb):.4f}", share(eb < ea)] if sel.any() else ["", "", ""]
+        clear = (b["two_modes"][ib[sel]] & b["truth_in_modes"][ib[sel]]) if "two_modes" in b else None
+        right = share(b["selected_right"][ib[sel]], clear) if "selected_right" in b and clear is not None else ""
+        rows.append(head + [f"{lo:g}-{hi:g}", int(sel.sum())] + stats + [right])
     return rows
 
 
@@ -444,11 +478,12 @@ def main():
     geo = [row for key, obs in runs.items() for row in geometry_rows(list(key), obs)]
     pair_header = ["scene", "mode", "repeat", "unimodal", "two_modes", "subset", "n", "share_improved"]
     pair_header += ["delta_median", "delta_mean"]
-    paired = []
+    paired, evidence = [], []
     for (scene, mode, stem, r), a in runs.items():
         for uni, two in PAIRS:
             if stem == uni and (scene, mode, two, r) in runs:
                 paired += paired_rows([scene, mode, r, uni, two], a, runs[(scene, mode, two, r)])
+                evidence += evidence_rows([scene, mode, r, uni, two], a, runs[(scene, mode, two, r)])
     args.out.mkdir(parents=True, exist_ok=True)
     write_csv(args.out / f"{args.experiment}_geometry.csv", geo_header, geo)
     write_csv(args.out / f"{args.experiment}_geometry_paired.csv", pair_header, paired)
@@ -469,6 +504,9 @@ def main():
                     boundary += boundary_rows([scene, mode, stem], err, dist)
     boundary_header = ["scene", "mode", "arm", "bin", "n", "err_median", f"share_err_gt_{LOG_THRESH}"]
     write_csv(args.out / f"{args.experiment}_boundary.csv", boundary_header, boundary)
+    evidence_header = ["scene", "mode", "repeat", "unimodal", "two_modes", "bin", "n", "err_median_unimodal"]
+    evidence_header += ["err_median_two_modes", "share_improved", "share_selected_right"]
+    write_csv(args.out / f"{args.experiment}_evidence.csv", evidence_header, evidence)
 
     print("config mode n misread_share err_median_read_ok err_median_misread (pooled over scenes and repeats)")
     for stem in stems:
