@@ -7,10 +7,12 @@ Same runs, reference and validity rules as scripts/analyze_eth3d.py. For every v
 reference depth appears anywhere in the pipeline's fitting disk on the internal prior map (in_patch) and in the
 cached full-resolution prediction over the same footprint (in_full). Writes misread_groups.csv, validity.csv,
 labels_<scene>.npz, examples.csv and sheets of misread, flagged keypoints whose second mode misses the reference (sheet_00.png, ...).
+errors.csv and paired.csv hold the landmark depth error per arm, and paired differences, on the misread groups.
 """
 
 import argparse
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 import matplotlib
@@ -23,7 +25,8 @@ import yaml
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from analyze_eth3d import SCENES, group_scale, ref_labels, run_observations, scene_images  # noqa: E402
+from analyze_eth3d import PAIRS, SCENES, delta_stats, group_scale, ref_labels, run_observations  # noqa: E402
+from analyze_eth3d import scene_images  # noqa: E402
 from analyze_replica import LOG_THRESH, SURF_RADIUS, reference, share, write_csv  # noqa: E402
 from table import parse_experiment, read_yaml  # noqa: E402
 
@@ -102,6 +105,58 @@ def group_rows(head, lab):
 def validity_rows(head, counts):
     """One row per flag value: keys and the stage that dropped them; counts: flagged -> stage -> n."""
     return [head + [int(f)] + [counts[f][s] for s in STAGES] for f in (True, False)]
+
+
+def error_subsets(lab):
+    """Masks over the valid keys: read_ok, then per misread group all keys, the flagged ones and the flagged ones
+    whose second mode is closer to the reference than the read."""
+    out = {"read_ok": ~lab["misread"]}
+    closer = np.abs(np.nan_to_num(lab["e_m2"], nan=np.inf)) < np.abs(lab["e_read"])
+    for lo, hi, name in GROUPS:
+        g = lab["misread"] & (np.abs(lab["e_read"]) >= lo) & (np.abs(lab["e_read"]) < hi)
+        f = g & lab["flagged"]
+        out.update({name: g, f"{name} flagged": f, f"{name} flagged closer": f & closer})
+    return out
+
+
+def score_runs(runs, keys, z_ref):
+    """run -> (indices into keys, |log z_est - log z_ref|) with one scale per run (median z_ref / z_cam over its
+    valid keys), as analyze_scene scores runs."""
+    index = {k: i for i, k in enumerate(keys)}
+    scored = {}
+    for run, o in runs.items():
+        keep = np.array([k in index for k in o["key"]])
+        if keep.any():
+            idx = np.array([index[k] for k, kp in zip(o["key"], keep) if kp])
+            z_est = np.median(z_ref[idx] / o["z_cam"][keep]) * o["z_cam"][keep]
+            scored[run] = (idx, np.abs(np.log(z_est) - np.log(z_ref[idx])))
+    return scored
+
+
+def run_errors(scored, subsets):
+    """Errors per (arm, subset) pooled over repeats and sets, and paired differences second - first per
+    (first, second, subset) on the same keypoint in the same repeat and set."""
+    errs, deltas = defaultdict(list), defaultdict(list)
+    for (arm, _, _), (idx, err) in scored.items():
+        for sub, m in subsets.items():
+            errs[(arm, sub)].append(err[m[idx]])
+    for a, c in PAIRS:
+        for (arm, r, set_id), (ia_, ea) in scored.items():
+            if arm != a or (c, r, set_id) not in scored:
+                continue
+            ic_, ec = scored[(c, r, set_id)]
+            common, ia, ic = np.intersect1d(ia_, ic_, return_indices=True)
+            for sub, m in subsets.items():
+                deltas[(a, c, sub)].append((ec[ic] - ea[ia])[m[common]])
+    return {k: np.concatenate(v) for k, v in errs.items()}, {k: np.concatenate(v) for k, v in deltas.items()}
+
+
+def error_rows(head, errs, deltas):
+    """Rows of errors.csv and paired.csv from the pooled arrays."""
+    e_rows = [head + [arm, sub, len(e)] + ([f"{np.median(e):.4f}", f"{np.quantile(e, 0.9):.4f}"] if len(e) else
+                                         ["", ""]) for (arm, sub), e in errs.items()]
+    d_rows = [head + [a, c, sub, len(d)] + delta_stats(d) for (a, c, sub), d in deltas.items()]
+    return e_rows, d_rows
 
 
 def draw_counts(rng, counts, n):
@@ -301,8 +356,9 @@ def inspect_scene(scene, mode, exp, arms, parser, images, dataset, n, rng):
                 "laser": window(rel_log(lr["depth"], lr["count"] > 0, 1.0, z_ref[j]), kp, CROP / 2, *fr),  # metres
             })
     rng.shuffle(examples)
+    errs, deltas = run_errors(score_runs(runs, keys, z_ref), error_subsets(lab))
     return {"counts": counts, "lab": lab, "n_cand": len(cand), "examples": examples, "facts": facts,
-            "missing": missing}
+            "missing": missing, "errs": errs, "deltas": deltas}
 
 
 def main():
@@ -352,6 +408,21 @@ def main():
     print("\n" + " ".join(val_header))
     for row in val:
         print(" ".join(str(v) for v in row))
+    e_rows, d_rows = [], []
+    for s, r in results.items():
+        e, d = error_rows([s], r["errs"], r["deltas"])
+        e_rows, d_rows = e_rows + e, d_rows + d
+    pool = lambda name: {k: np.concatenate([r[name][k] for r in results.values() if k in r[name]])  # noqa: E731
+                         for k in dict.fromkeys(k for r in results.values() for k in r[name])}
+    e_all, d_all = error_rows(["all"], pool("errs"), pool("deltas"))
+    err_header = ["scene", "arm", "subset", "n", "err_median", "err_p90"]
+    pair_header = ["scene", "first", "second", "subset", "n", "share_improved", "delta_median", "delta_mean"]
+    write_csv(args.out / "errors.csv", err_header, e_rows + e_all)
+    write_csv(args.out / "paired.csv", pair_header, d_rows + d_all)
+    for header, rows in ((err_header, e_all), (pair_header, d_all)):
+        print("\n" + " ".join(header) + " (pooled)")
+        for row in rows:
+            print(" ".join(str(v) for v in row))
 
     # sheets: a uniform draw of n from the pooled candidates, taken from each scene's random kept list
     scenes = list(results)
