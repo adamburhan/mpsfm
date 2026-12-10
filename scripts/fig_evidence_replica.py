@@ -85,12 +85,12 @@ def main():
     axes[0].plot(x, one, "o--", ms=3, lw=1.2, color=DARK)
     axes[0].plot(x, two, "o-", ms=3, lw=1.2, color=MIX)
     axes[0].annotate("one mode", (x[1], one[1]), (6, 4), textcoords="offset points", color=DARK, fontsize=ANNOT)
-    axes[0].annotate("two modes", (x[0], two[0]), (6, 5), textcoords="offset points", color=MIX, fontsize=ANNOT)
+    axes[0].annotate("two modes", (x[0], two[0]), (6, 8), textcoords="offset points", color=MIX, fontsize=ANNOT)
     if args.robust:
         rob = read(args.csv, args.robust)
         y = percent(np.array([rob[b][1][0] if b in rob else np.nan for b in bins]))
         axes[0].plot(x, y, "o:", ms=3, lw=1.2, color=GREY)
-        axes[0].annotate("robust loss", (x[0], y[0]), (6, 4), textcoords="offset points", color=GREY, fontsize=ANNOT)
+        axes[0].annotate("robust configuration", (x[0], y[0]), (6, 5), textcoords="offset points", color=GREY, fontsize=ANNOT)
     axes[0].set_ylim(0, None)
     axes[0].yaxis.set_major_locator(matplotlib.ticker.MultipleLocator(5))
     axes[0].set_ylabel("median depth error [%]")
@@ -104,7 +104,7 @@ def main():
     axes[1].set_ylabel("correct mode chosen [%]")
     for ax, tag in zip(axes, "ab"):
         ax.set_xticks(x, [b.replace("-inf", "+").replace("-", "\u2013") for b in bins])
-        ax.set_xlabel("widest triangulation angle [deg]", labelpad=13)
+        ax.set_xlabel("widest triangulation angle [deg]", labelpad=17)
         ax.spines[["top", "right"]].set_visible(False)
         ax.grid(color="#E3E6E9", lw=0.5)
         ax.set_axisbelow(True)
