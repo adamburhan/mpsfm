@@ -30,6 +30,7 @@ TRI_BINS = [0, 1, 2, 4, 8, 16, np.inf]  # degrees, widest triangulation angle of
 PAIRS = [("unimodal", "maxmix"), ("unimodal_robust", "maxmix_robust")]
 PAIRS += [("masked", "maxmix"), ("masked_robust", "maxmix_robust")]
 PAIRS += [("unimodal", "unimodal_cauchy"), ("unimodal", "unimodal_filter")]
+PAIRS += [("unimodal_cauchy", "maxmix_cauchy"), ("unimodal_filter", "maxmix_filter")]
 PAIRS += [("gt_" + a, "gt_" + b) for a, b in PAIRS]
 
 
