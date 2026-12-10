@@ -6,7 +6,7 @@ Usage (inside the container, CPU):
 Same runs, reference and validity rules as scripts/analyze_eth3d.py. For every valid keypoint it asks whether the
 reference depth appears anywhere in the pipeline's fitting disk on the internal prior map (in_patch) and in the
 cached full-resolution prediction over the same footprint (in_full). Writes misread_groups.csv, validity.csv,
-examples.csv and sheets of misread, flagged keypoints whose second mode misses the reference (sheet_00.png, ...).
+labels_<scene>.npz, examples.csv and sheets of misread, flagged keypoints whose second mode misses the reference (sheet_00.png, ...).
 """
 
 import argparse
@@ -329,6 +329,7 @@ def main():
         res = inspect_scene(scene, args.mode, exp, arms, parser, images, ETH3DDataset, args.n, rng)
         if res is not None:
             results[scene] = res
+            np.savez(args.out / f"labels_{scene}.npz", **res["lab"])  # per valid keypoint
             print(res["facts"])
             print(f"{scene}: {res['n_cand']} sheet candidates, {res['missing']} missing runs")
 
