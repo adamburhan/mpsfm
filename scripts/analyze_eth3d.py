@@ -97,9 +97,8 @@ def ref_labels(ref, pix, z_ref):
     return surface, edge
 
 
-def read_labels(read, modes, z_ref, groups):
-    """Per keypoint: misread, flagged (second mode), truth in modes and confirmed (misread, flagged and the reference
-    on the second mode), with one scale per group (set, image) fitted as the median z_ref / read over the group."""
+def group_scale(read, z_ref, groups):
+    """One scale per group (set, image): the median z_ref / read over the group's positive reads."""
     ids = {}
     gid = np.array([ids.setdefault(g, len(ids)) for g in groups])
     scale = np.full(len(read), np.nan)
@@ -107,6 +106,13 @@ def read_labels(read, modes, z_ref, groups):
         m = (gid == g) & (read > 0)
         if m.any():
             scale[gid == g] = np.median(z_ref[m] / read[m])
+    return scale
+
+
+def read_labels(read, modes, z_ref, groups):
+    """Per keypoint: misread, flagged (second mode), truth in modes and confirmed (misread, flagged and the reference
+    on the second mode), with one scale per group (set, image) fitted as the median z_ref / read over the group."""
+    scale = group_scale(read, z_ref, groups)
     lz = np.log(z_ref)
     misread = np.abs(np.log(np.maximum(scale * read, 1e-9)) - lz) > LOG_THRESH
     lm = np.log(np.maximum(modes, 1e-9))
@@ -295,6 +301,37 @@ def binning(sets, arms, column, n_arm_cols):
             print(f"    {c} - {a}: " + "; ".join(line))
 
 
+def scene_images(scene, modes, out):
+    """Parser and mapper images of one scene: one mapper without mapping, so the monocular prior and its fitted
+    mixture of every image of the modes' test sets."""
+    # mpsfm imports after numpy: pycolmap loaded first makes matplotlib's ft2font abort
+    from mpsfm.data_proc.eth3d import ETH3DDataset, ETH3DParser
+    from mpsfm.sfm.mapper import MpsfmMapper
+    from mpsfm.utils.tools import load_cfg
+    from mpsfm.vars import gvars
+
+    parser = ETH3DParser(scene)
+    ref_imids = set()
+    for mode in modes:
+        p = ETH3DDataset.testsets / scene / f"{mode}.yaml"
+        if p.exists():
+            ref_imids |= {i for ims in yaml.safe_load(open(p)).values() for i in ims}
+    # one mapper without mapping per scene: the monocular prior and its fitted mixture of every image
+    conf = load_cfg(gvars.SFM_CONFIG_DIR / "thesis/maxmix.yaml", return_name=False)
+    conf.verbose = 0
+    conf.extract = []
+    MpsfmMapper.freeze_conf = False
+    mapper = MpsfmMapper(
+        conf=conf,
+        references=[parser.rec.images[i].name for i in sorted(ref_imids)],
+        cache_dir=ETH3DDataset.default_cache_dir / scene,
+        sfm_outputs_dir=out / "sfm_tmp" / scene,
+        scene_parser=parser,
+        ref_imids=sorted(ref_imids),
+    )
+    return parser, mapper.mpsfm_rec.images
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("experiment")
@@ -315,32 +352,10 @@ def main():
         if path.exists():
             results[scene] = pickle.loads(path.read_bytes())
             continue
-        # mpsfm imports after numpy: pycolmap loaded first makes matplotlib's ft2font abort
-        from mpsfm.data_proc.eth3d import ETH3DDataset, ETH3DParser
-        from mpsfm.sfm.mapper import MpsfmMapper
-        from mpsfm.utils.tools import load_cfg
-        from mpsfm.vars import gvars
+        from mpsfm.data_proc.eth3d import ETH3DDataset
 
-        parser = ETH3DParser(scene)
-        ref_imids = set()
-        for mode in modes:
-            p = ETH3DDataset.testsets / scene / f"{mode}.yaml"
-            if p.exists():
-                ref_imids |= {i for ims in yaml.safe_load(open(p)).values() for i in ims}
-        # one mapper without mapping per scene: the monocular prior and its fitted mixture of every image
-        conf = load_cfg(gvars.SFM_CONFIG_DIR / "thesis/maxmix.yaml", return_name=False)
-        conf.verbose = 0
-        conf.extract = []
-        MpsfmMapper.freeze_conf = False
-        mapper = MpsfmMapper(
-            conf=conf,
-            references=[parser.rec.images[i].name for i in sorted(ref_imids)],
-            cache_dir=ETH3DDataset.default_cache_dir / scene,
-            sfm_outputs_dir=args.out / "sfm_tmp" / scene,
-            scene_parser=parser,
-            ref_imids=sorted(ref_imids),
-        )
-        results[scene] = analyze_scene(scene, exp, modes, arms, parser, mapper.mpsfm_rec.images, ETH3DDataset)
+        parser, images = scene_images(scene, modes, args.out)
+        results[scene] = analyze_scene(scene, exp, modes, arms, parser, images, ETH3DDataset)
         path.write_bytes(pickle.dumps(results[scene]))
         print(f"{scene}: {len(results[scene]['sets'])} sets, {results[scene]['missing']} missing runs")
 
