@@ -11,6 +11,7 @@ same quads handed to Blender; Blender's Z pass of the middle frame cross-checks 
 Needs the bpy wheel (Python 3.13), numpy, Pillow, matplotlib and OpenEXR in one environment:
   uv venv --python 3.13 venv && uv pip install --python venv/bin/python bpy==5.3.1 numpy pillow matplotlib OpenEXR
   venv/bin/python scripts/make_box_scene.py --out <raw root> --textures <download dir> --figures <dir>
+  (--scene boxes_close --spacing 0.01 writes the low-parallax version next to it)
 Then: python mpsfm/data_proc/prepare/replica.py --root <raw root> --scenes boxes --traj-convention c2w ...
 """
 
@@ -465,12 +466,16 @@ def figures(out, fig_dir, qs):
 
 
 def main():
+    global SCENE, SPACING
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True, help="raw root: gets cam_params.json and boxes/")
     ap.add_argument("--textures", type=Path, required=True, help="download cache for the texture maps")
     ap.add_argument("--figures", type=Path, required=True)
     ap.add_argument("--samples", type=int, default=SAMPLES)
+    ap.add_argument("--scene", default=SCENE, help="scene name, for a second version of the scene")
+    ap.add_argument("--spacing", type=float, default=SPACING, help="m between consecutive cameras")
     args = ap.parse_args()
+    SCENE, SPACING = args.scene, args.spacing
 
     qs = quads()
     poses = [c2w(c) for c in cam_centres()]
