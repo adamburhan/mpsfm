@@ -61,6 +61,9 @@ class MpsfmMapper(BaseClass):
         "reconstruction": {**MpsfmReconstruction.default_conf},
         "next_view": {**ImageSelection.default_conf},
         # mpsfm logic
+        # maxmix only: lift a two-mode keypoint with the candidate (read or second mode) that the track's other
+        # views reproject better (triangulator lifts, retriangulation and the initial pair)
+        "lift_best_candidate": False,
         "integrate": True,
         "int_covs_every_iter": False,
         "int_covs": False,
@@ -97,6 +100,9 @@ class MpsfmMapper(BaseClass):
         self.conf.reconstruction.colmap_options = self.conf.colmap_options
         self.conf.registration.colmap_options = self.conf.colmap_options
         self.conf.registration.depth_factor = self.conf.ba.depth_factor
+        self.conf.registration.lift_best_candidate = self.conf.lift_best_candidate
+        self.conf.triangulator.depth_factor = self.conf.ba.depth_factor
+        self.conf.triangulator.lift_best_candidate = self.conf.lift_best_candidate
         self.conf.next_view.colmap_options = self.conf.colmap_options
         self.conf.triangulator.colmap_options = self.conf.colmap_options
 

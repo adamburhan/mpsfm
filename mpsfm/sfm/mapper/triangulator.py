@@ -3,7 +3,8 @@ import pycolmap
 from pycolmap import IncrementalTriangulator, IncrementalTriangulatorOptions
 
 from mpsfm.baseclass import BaseClass
-from mpsfm.utils.geometry import has_point_positive_depth
+from mpsfm.utils import diag
+from mpsfm.utils.geometry import has_point_positive_depth, lift_choice
 
 
 class ColmapTriangulatorWrapper:
@@ -24,6 +25,8 @@ class MpsfmTriangulator(BaseClass, ColmapTriangulatorWrapper):
         "retri_min_angle": 1.5,
         "lift_low_parallax": True,
         "nsafe_threshold": 60,
+        "depth_factor": "<--->",
+        "lift_best_candidate": "<--->",
         "verbose": 0,
     }
 
@@ -43,8 +46,40 @@ class MpsfmTriangulator(BaseClass, ColmapTriangulatorWrapper):
         """Triangulate image with the given image id."""
         return self._triangulate_image(*args, **kwargs)
 
+    def _lift_best(self):
+        return self.conf.lift_best_candidate is True and self.conf.depth_factor == "maxmix"
+
+    def _pick_lift(self, limid, ptid, xy, d, xyz, imids, ptids, cams_from_world, decisions):
+        """xyz lifted from the read, or from the second mode when the track's other views reproject it better."""
+        image = self.mpsfm_rec.images[limid]
+        d_alt = image.depth.second_mode_at_kps(np.array([ptid]))
+        if d_alt is None or np.isnan(d_alt[0]):
+            return xyz
+        camera = self.mpsfm_rec.rec.cameras[image.camera_id]
+        alt = image.cam_from_world.inverse() * (
+            np.concatenate([camera.cam_from_img(xy), np.ones((xy.shape[0], 1))], -1) * d_alt[:, None]
+        )
+        views = [
+            (P.matrix(), self.mpsfm_rec.rec.cameras[self.mpsfm_rec.images[i].camera_id].calibration_matrix(),
+             np.array(self.mpsfm_rec.images[i].points2D[p].xy))
+            for i, p, P in zip(imids, ptids, cams_from_world)
+            if i != limid
+        ]
+        pick, err = lift_choice(np.vstack([xyz[0], alt[0]]), views)
+        scale = image.depth.scale
+        decisions.append((limid, ptid, d[0, 0] / scale, d_alt[0] / scale, err[0], err[1], len(views), pick))
+        return alt if pick else xyz
+
+    @staticmethod
+    def _dump_lifts(place, decisions):
+        if decisions and diag.enabled():
+            cols = np.array(decisions, dtype=float).T
+            names = ("imid", "p2d", "read", "mode2", "err_read", "err_mode2", "n_views", "picked")
+            diag.dump(f"lift_{place}", **dict(zip(names, cols)))
+
     def _triangulate_image(self, imid, **kwargs) -> bool:
         in3D = set(self.mpsfm_rec.points3D.keys())
+        decisions = []
         self._triangulator.triangulate_image(self.options, imid)
         if self.conf.lift_low_parallax:
             diff3D = np.array(list(set(self.mpsfm_rec.points3D.keys()) - in3D))
@@ -74,6 +109,10 @@ class MpsfmTriangulator(BaseClass, ColmapTriangulatorWrapper):
                         xyz = lift_image.cam_from_world.inverse() * (
                             np.concatenate([lift_camera.cam_from_img(xy), np.ones((xy.shape[0], 1))], -1) * d
                         )
+                        if self._lift_best():
+                            xyz = self._pick_lift(
+                                limid, ptids[liftid], xy, d, xyz, imids, ptids, cams_from_world, decisions
+                            )
 
                         track = pycolmap.Track()
                         for imid_, ptid, cam_from_world in zip(imids, ptids, cams_from_world):
@@ -81,6 +120,7 @@ class MpsfmTriangulator(BaseClass, ColmapTriangulatorWrapper):
                                 track.add_element(imid_, ptid)
                         self.mpsfm_rec.obs.add_point3D(xyz[0], track)
                         break
+            self._dump_lifts("triangulate", decisions)
 
         return True
 
@@ -130,6 +170,7 @@ class MpsfmTriangulator(BaseClass, ColmapTriangulatorWrapper):
 
         ids = []
         count = 0
+        decisions = []
         for point3D_id in risky_p3ds:
             point3D = self.mpsfm_rec.points3D[point3D_id]
             imids = [el.image_id for el in point3D.track.elements]
@@ -150,6 +191,10 @@ class MpsfmTriangulator(BaseClass, ColmapTriangulatorWrapper):
                     xyz = lift_image.cam_from_world.inverse() * (
                         np.concatenate([lift_camera.cam_from_img(xy), np.ones((xy.shape[0], 1))], -1) * d
                     )
+                    if self._lift_best():
+                        xyz = self._pick_lift(
+                            imid, ptids[liftid], xy, d, xyz, imids, ptids, cams_from_world, decisions
+                        )
 
                     track = pycolmap.Track()
                     for imid_, ptid, cam_from_world in zip(imids, ptids, cams_from_world):
@@ -159,6 +204,7 @@ class MpsfmTriangulator(BaseClass, ColmapTriangulatorWrapper):
                     ids.append(pts3didx)
                     count += 1
                     break
+        self._dump_lifts("retriangulate", decisions)
 
         return out
 

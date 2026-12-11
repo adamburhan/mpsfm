@@ -5,7 +5,8 @@ import pycolmap
 
 from mpsfm.baseclass import BaseClass
 from mpsfm.sfm.estimators import AbsolutePose, RelativePose
-from mpsfm.utils.geometry import calculate_triangulation_angle, has_point_positive_depth
+from mpsfm.utils import diag
+from mpsfm.utils.geometry import calculate_triangulation_angle, has_point_positive_depth, lift_choice
 
 
 class MpsfmRegistration(BaseClass):
@@ -23,6 +24,7 @@ class MpsfmRegistration(BaseClass):
         "resample_bunlde": False,  # exploration,
         "colmap_options": "<--->",
         "depth_factor": "<--->",
+        "lift_best_candidate": "<--->",
         "verbose": 0,
     }
 
@@ -282,6 +284,19 @@ class MpsfmRegistration(BaseClass):
 
         unproj_3D1, valid_lifted = self._lift_points_for_init(imid1, kps1, camera1)
         valid_matches = matches[valid_lifted[matches[:, 0]]]
+
+        def alt(rescale):
+            """Second-mode lifts of image 1 with the same rescale, and what the choice needs (lift_best_candidate)."""
+            if self.conf.lift_best_candidate is not True or self.conf.depth_factor != "maxmix":
+                return None
+            depth = self.mpsfm_rec.images[imid1].depth
+            d_alt = depth.second_mode_at_kps(np.arange(len(kps1)))
+            if d_alt is None:
+                return None
+            ray = np.concatenate([camera1.cam_from_img(kps1), np.ones((len(kps1), 1))], -1)
+            read = depth.data_prior_at_kps(kps1) / depth.scale
+            return ray * (d_alt * rescale)[:, None], d_alt / depth.scale, read, kps2, camera2, imid1
+
         AP_info = self.absolute_pose_estimator(kps2[valid_matches[:, 1]], unproj_3D1[valid_matches[:, 0]], camera2)
         triangles = np.array(points_triangulated["tri_angle"])
         if AP_info is None:
@@ -309,13 +324,13 @@ class MpsfmRegistration(BaseClass):
             unproj_3D1, valid_lifted = self._lift_points_for_init(imid1, kps1, camera1, rescale=rescale)
             valid_matches = inlier_matches[valid_lifted[inlier_matches[:, 0]]]
             points_lifted = self._candidate_lift_for_init(
-                pycolmap.Rigid3d(), cam_form_world2, valid_matches, unproj_3D1
+                pycolmap.Rigid3d(), cam_form_world2, valid_matches, unproj_3D1, alt=alt(rescale)
             )
 
         else:
             cam_form_world2 = AP_info["cam_from_world"]
             points_lifted = self._candidate_lift_for_init(
-                pycolmap.Rigid3d(), cam_form_world2, valid_matches, unproj_3D1, AP_info["inlier_mask"]
+                pycolmap.Rigid3d(), cam_form_world2, valid_matches, unproj_3D1, AP_info["inlier_mask"], alt=alt(1)
             )
             # gathering lifted and triangulated points
             points_triangulated = self._candidate_points3D_for_init(
@@ -451,16 +466,24 @@ class MpsfmRegistration(BaseClass):
         """Triangulate points for the given image id."""
         return self.triangulator.triangulate_image(imid, **kwargs)
 
-    def _candidate_lift_for_init(self, cam_from_world1, cam_from_world2, matches, lifted3D, inliers=None):
-        """Collect candidate points for lifted 3D points."""
+    def _candidate_lift_for_init(self, cam_from_world1, cam_from_world2, matches, lifted3D, inliers=None, alt=None):
+        """Collect candidate points for lifted 3D points. With alt (lift_best_candidate), a two-mode keypoint of
+        image 1 is lifted with its second mode when image 2 reprojects that candidate better."""
         if inliers is None:
             inliers = slice(None)
 
         candidate_points = defaultdict(list)
+        decisions = []
 
         for match in matches[inliers]:
             pt2d_id_1, pt2d_id_2 = match
             xyz = lifted3D[pt2d_id_1]
+            if alt is not None and not np.isnan(alt[1][pt2d_id_1]):
+                alt3D, mode2, read, kps2, camera2, imid1 = alt
+                view = (cam_from_world2.matrix(), camera2.calibration_matrix(), kps2[pt2d_id_2])
+                pick, err = lift_choice(np.vstack([xyz, alt3D[pt2d_id_1]]), [view])
+                decisions.append((imid1, pt2d_id_1, read[pt2d_id_1], mode2[pt2d_id_1], err[0], err[1], 1, pick))
+                xyz = alt3D[pt2d_id_1] if pick else xyz
 
             projection_center1 = cam_from_world1.rotation.inverse() * -cam_from_world1.translation
             projection_center2 = cam_from_world2.rotation.inverse() * -cam_from_world2.translation
@@ -473,4 +496,7 @@ class MpsfmRegistration(BaseClass):
             candidate_points["posdepth1"].append(posdepth1)
             candidate_points["posdepth2"].append(posdepth2)
             candidate_points["xyz"].append(xyz)
+        if decisions and diag.enabled():
+            names = ("imid", "p2d", "read", "mode2", "err_read", "err_mode2", "n_views", "picked")
+            diag.dump("lift_init", **dict(zip(names, np.array(decisions, dtype=float).T)))
         return candidate_points

@@ -32,6 +32,9 @@ PAIRS += [("masked", "maxmix"), ("masked_robust", "maxmix_robust")]
 PAIRS += [("unimodal", "unimodal_cauchy"), ("unimodal", "unimodal_filter")]
 PAIRS += [("unimodal_cauchy", "maxmix_cauchy"), ("unimodal_filter", "maxmix_filter")]
 PAIRS += [("gt_" + a, "gt_" + b) for a, b in PAIRS]
+PAIRS += [("gt_unimodal", "gt_maxmix_lift"), ("gt_unimodal_robust", "gt_maxmix_robust_lift")]
+PAIRS += [("gt_maxmix", "gt_maxmix_lift"), ("gt_maxmix_robust", "gt_maxmix_robust_lift")]
+LIFT_PLACES = ("init", "triangulate", "retriangulate")
 
 
 # --- geometry, as in scripts/analyze_geometry_replica.py ---
@@ -362,7 +365,7 @@ def boundary_rows(head, err, dist):
 
 def evidence_rows(head, a, b):
     """Per triangulation-angle bin of a's misread keypoints: n, median errors of a and b, share where b
-    improves, share where b selects the right mode; a = unimodal run, b = two-mode run."""
+    improves, share where b (then a, when a is two-mode itself) selects the right mode; a = first run, b = second."""
     ia, ib = match(a["key"], b["key"])
     m = a["misread"][ia]
     ia, ib = ia[m], ib[m]
@@ -372,10 +375,61 @@ def evidence_rows(head, a, b):
         sel = (angle >= lo) & ((angle < hi) | (hi == np.inf))
         ea, eb = a["err"][ia[sel]], b["err"][ib[sel]]
         stats = [f"{np.median(ea):.4f}", f"{np.median(eb):.4f}", share(eb < ea)] if sel.any() else ["", "", ""]
-        clear = (b["two_modes"][ib[sel]] & b["truth_in_modes"][ib[sel]]) if "two_modes" in b else None
-        right = share(b["selected_right"][ib[sel]], clear) if "selected_right" in b and clear is not None else ""
-        rows.append(head + [f"{lo:g}-{hi:g}", int(sel.sum())] + stats + [right])
+        right = []
+        for o, i in ((b, ib[sel]), (a, ia[sel])):
+            clear = (o["two_modes"][i] & o["truth_in_modes"][i]) if "two_modes" in o else None
+            right.append(share(o["selected_right"][i], clear) if "selected_right" in o and clear is not None else "")
+        rows.append(head + [f"{lo:g}-{hi:g}", int(sel.sum())] + stats + right)
     return rows
+
+
+def lift_stats(recs, z_ref):
+    """Lift decisions (key, read, mode2, err_read, err_mode2, n_views, picked): n, share picking the second mode;
+    among keys with a reference, n and the shares where the picked candidate and where the read is the one closer to
+    it in log depth; share whose per-view RMS reprojection errors of the two candidates differ by less than 1 px."""
+    if not recs:
+        return [0, "", 0, "", "", ""]
+    key = [r[0] for r in recs]
+    read, mode2, e0, e1, nv, picked = np.array([r[1:] for r in recs], float).T
+    has = np.array([k in z_ref for k in key], bool)
+    zr = np.array([z_ref.get(k, np.nan) for k in key], float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        closer = (np.abs(np.log(mode2 / zr)) < np.abs(np.log(read / zr))).astype(float)  # 1: the second mode
+        rms = np.sqrt(np.stack([e0, e1]) / np.maximum(nv, 1))
+    near = np.abs(rms[0] - rms[1]) < 1.0
+    return [len(recs), share(picked == 1), int(has.sum()), share(picked == closer, has), share(closer == 0, has),
+            share(near)]
+
+
+def lift_rows(head, runs_dumps, z_ref):
+    """Rows of the lift table per place, pooled over runs; runs_dumps: per run, (place, set_id, dump) in sequence
+    order. Columns over all decisions, then over each keypoint's last decision of the run."""
+    rows = []
+    for place in LIFT_PLACES:
+        recs, last = [], []
+        for dumps in runs_dumps:
+            seen = {}
+            for pl, set_id, d in dumps:
+                if pl != place:
+                    continue
+                for j in range(len(d["imid"])):
+                    key = (set_id, int(d["imid"][j]), int(d["p2d"][j]))
+                    rec = (key,) + tuple(float(d[c][j]) for c in ("read", "mode2", "err_read", "err_mode2",
+                                                                  "n_views", "picked"))
+                    recs.append(rec)
+                    seen[key] = rec
+            last += list(seen.values())
+        if recs:
+            rows.append(head + [place] + lift_stats(recs, z_ref) + lift_stats(last, z_ref))
+    return rows
+
+
+def lift_dumps(run_dir, set_id):
+    """The lift_<place> dumps of one run in sequence order, as (place, set_id, dump)."""
+    out = []
+    for f in sorted((run_dir / "diag").glob("*_lift_*.npz")):
+        out.append((f.stem.split("_lift_")[1], set_id, dict(np.load(f))))
+    return out
 
 
 def collect_runs(exp, scene, mode, parser, dataset, dropped, missing):
@@ -507,7 +561,25 @@ def main():
     write_csv(args.out / f"{args.experiment}_boundary.csv", boundary_header, boundary)
     evidence_header = ["scene", "mode", "repeat", "unimodal", "two_modes", "bin", "n", "err_median_unimodal"]
     evidence_header += ["err_median_two_modes", "share_improved", "share_selected_right"]
+    evidence_header += ["share_selected_right_first"]
     write_csv(args.out / f"{args.experiment}_evidence.csv", evidence_header, evidence)
+    lift = []
+    for scene in exp["SCENES"]:
+        for mode in exp["MODES"]:
+            path = ReplicaDataset.testsets / scene / f"{mode}.yaml"
+            testsets = yaml.safe_load(open(path)) if path.exists() else {}
+            z_ref = {k: z for (sc, m, _, _), o in runs.items() if (sc, m) == (scene, mode)
+                     for k, z in zip(o["key"], o["z_ref"])}
+            for stem in [s for s in stems if s.endswith("_lift")]:
+                exp_dir = ReplicaDataset.default_exp_dir / "reconstruction" / mode / scene
+                per_run = [lift_dumps(exp_dir / str(set_id) / f"{stem}_r{r}", set_id)
+                           for r in range(exp["REPEATS"]) for set_id in testsets]
+                lift += lift_rows([scene, mode, stem], per_run, z_ref)
+    if lift:
+        half = ["n", "share_picked_mode2", "n_with_reference", "share_picked_closer", "share_read_closer",
+                "share_rms_within_1px"]
+        lift_header = ["scene", "mode", "arm", "place"] + half + [f"last_{c}" for c in half]
+        write_csv(args.out / f"{args.experiment}_lift.csv", lift_header, lift)
 
     print("config mode n misread_share err_median_read_ok err_median_misread (pooled over scenes and repeats)")
     for stem in stems:

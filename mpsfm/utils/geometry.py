@@ -19,6 +19,19 @@ def project3D(points3D, H, K):
     return pts, depth
 
 
+def lift_choice(xyz, views):
+    """Which candidate point (row of xyz) to lift: the lower summed squared reprojection error in px over views,
+    a list of (cam_from_world 3x4, K, observed xy); a candidate behind a view is worse than any finite error, and a
+    tie, as with no view, keeps candidate 0. Returns (index, summed errors)."""
+    err = np.zeros(len(xyz))
+    for P, K, xy in views:
+        cam = xyz @ P[:, :3].T + P[:, 3]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            px = (cam @ K.T)[:, :2] / cam[:, 2:]
+        err += np.where(cam[:, 2] > 0, ((px - xy) ** 2).sum(1), np.inf)
+    return int(err[1] < err[0]), err
+
+
 def unproject_depth_map_to_world(depth, K, H, mask=None):
     """Unproject depth map to 3D points in world coordinates."""
     h, w = depth.shape
