@@ -113,7 +113,7 @@ def cross_depth_error(K, w2c_i, w2c_j, depth_i, depth_j, stride=8):
     return float(np.median(err)), int(valid.sum())
 
 
-def verify_convention(K, traj, scene_dir, frame_ids, depth_scale):
+def verify_convention(K, traj, scene_dir, frame_ids, depth_scale, given="auto"):
     """Test c2w vs w2c on two frame pairs from the window; return (convention, report, scale_mult).
 
     The convention decision is robust to a wrong depth scale, but the absolute
@@ -122,6 +122,9 @@ def verify_convention(K, traj, scene_dir, frame_ids, depth_scale):
     convention, sweep a global depth multiplier: the consistency error is
     minimized at the true scale (the parallax term breaks the degeneracy), and
     the argmin must land at ~1x for the assumed cam_params scale to be correct.
+
+    A given convention (not "auto") skips the vote and the scale sweep (scale_mult None): a camera translating
+    parallel to fronto-parallel planes sees the same depth under either convention and any scale.
     """
     pairs = [(frame_ids[0], frame_ids[min(2, len(frame_ids) - 1)]), (frame_ids[0], frame_ids[-1])]
     depths = {
@@ -132,6 +135,8 @@ def verify_convention(K, traj, scene_dir, frame_ids, depth_scale):
     for name, to_w2c in [("c2w", np.linalg.inv), ("w2c", lambda M: M)]:
         errs = [cross_depth_error(K, to_w2c(traj[i]), to_w2c(traj[j]), depths[i], depths[j])[0] for i, j in pairs]
         report[name] = float(np.mean(errs))
+    if given != "auto":
+        return given, report, None
     best = min(report, key=report.get)
     other = max(report, key=report.get)
     if not (report[best] < 0.02 and report[other] > 5 * report[best]):
@@ -196,15 +201,17 @@ def prepare_scene(args, scene, out_data, out_testsets):
     assert frame_ids[-1] < len(traj), f"{scene}: window end {frame_ids[-1]} >= {len(traj)} frames"
 
     K = np.array([[cam["fx"], 0, cam["cx"]], [0, cam["fy"], cam["cy"]], [0, 0, 1]])
-    convention, report, scale_mult = verify_convention(K, traj, scene_dir, frame_ids, cam["scale"])
+    convention, report, scale_mult = verify_convention(
+        K, traj, scene_dir, frame_ids, cam["scale"], args.traj_convention
+    )
     w2c_all = np.linalg.inv(traj) if convention == "c2w" else traj
 
     centers = np.linalg.inv(w2c_all[frame_ids])[:, :3, 3]
     steps = np.linalg.norm(np.diff(centers, axis=0), axis=1)
     print(
         f"{scene}: traj is {convention} (median |log depth err| c2w={report['c2w']:.4f} w2c={report['w2c']:.4f}, "
-        f"scale argmin {scale_mult:.3f}x); "
-        f"window step mean={steps.mean():.4f} max={steps.max():.4f} path={steps.sum():.4f}"
+        + ("given, not voted); " if scale_mult is None else f"scale argmin {scale_mult:.3f}x); ")
+        + f"window step mean={steps.mean():.4f} max={steps.max():.4f} path={steps.sum():.4f}"
     )
 
     if rec_dir.exists() and not args.overwrite:
@@ -233,6 +240,7 @@ def prepare_scene(args, scene, out_data, out_testsets):
                     "depth_invalid_value": 0,
                     "depth_semantics": "z-depth (validated by cross-frame consistency check)",
                     "traj_convention": convention,
+                    "traj_convention_source": "voted" if args.traj_convention == "auto" else "given",
                     "convention_check_median_log_err": report,
                     "depth_scale_check_argmin_multiplier": scale_mult,
                     "imid_offset": 1,
@@ -259,6 +267,8 @@ def main():
     parser.add_argument("--num-frames", type=int, default=CANONICAL_NUM)
     parser.add_argument("--mode-name", type=str, default="mini", help="Testset yaml name (= benchmark -m mode)")
     parser.add_argument("-o", "--overwrite", action="store_true")
+    parser.add_argument("--traj-convention", choices=["auto", "c2w", "w2c"], default="auto",
+                        help="auto votes by cross-frame depth consistency; a given one skips the vote and scale sweep")
     args = parser.parse_args()
 
     failed = []
