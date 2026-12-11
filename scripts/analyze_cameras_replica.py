@@ -1,11 +1,14 @@
 """Camera-position error and per-image depth-scale spread of the edge-share runs.
 
 Usage: python scripts/analyze_cameras_replica.py --out <csv> [--levels 000 075 100] [--arms ...] [--repeat 0]
+       python scripts/analyze_cameras_replica.py <experiment> --out <csv>
 
 Per level and arm, averaged over the six derived scenes (room0, office3 x seeds 0-2): camera position error after a
 similarity alignment to the true centres (total, along the true view axis, sideways), the spread of the per-image
 depth scales of the last global bundle adjustment (max/min - 1, from the diag dumps), mean scale times the alignment
-scale, and the mean baseline between consecutive cameras. Reads binary/text COLMAP files directly (no pycolmap).
+scale, the mean baseline between consecutive cameras, and the median position error, also as a percentage of the
+set's mean spacing between consecutive frames. With an experiment name: one row per run (scene, mode, set, arm,
+repeat) of experiments/<experiment>.sh. Reads binary/text COLMAP files directly (no pycolmap).
 """
 
 import argparse
@@ -17,10 +20,13 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
 
 from mpsfm.vars import lvars  # noqa: E402
+from table import parse_experiment  # noqa: E402  (scripts/ is on sys.path when run as a script)
 
 
 def qvec2R(q):
@@ -73,16 +79,76 @@ def umeyama(src, dst):
     return s, R, mu_d - s * R @ mu_s
 
 
+def run_metrics(run, gt, set_imids):
+    """Camera and depth-scale numbers of one run (see the module docstring), or None if its model is missing."""
+    if not (run / "sparse" / "0" / "images.bin").exists():
+        print(f"missing {run}")
+        return None
+    est = read_images_bin(run / "sparse" / "0" / "images.bin")
+    ids = sorted(est)
+    Ce = np.array([-est[i][0].T @ est[i][1] for i in ids])
+    Cg = np.array([-gt[i][0].T @ gt[i][1] for i in ids])
+    sc, R, t = umeyama(Ce, Cg)
+    d = (sc * (R @ Ce.T).T + t) - Cg
+    fwd = np.array([gt[i][0][2] for i in ids])  # optical axis in world
+    along = np.abs((d * fwd).sum(1))
+    lat = np.sqrt(np.maximum((d**2).sum(1) - along**2, 0))
+    base = np.linalg.norm(Cg[1:] - Cg[:-1], axis=1).mean()
+    Cs = np.array([-gt[i][0].T @ gt[i][1] for i in set_imids])
+    spacing = np.linalg.norm(Cs[1:] - Cs[:-1], axis=1).mean()  # the whole set, registered or not
+    # per-image depth scale from the last global dump
+    scales = {}
+    for f in sorted(glob.glob(f"{run}/diag/*_ba_*.npz")):
+        z = np.load(f, allow_pickle=True)
+        if str(z["ba_mode"]) == "global":
+            scales[int(os.path.basename(f)[:-4].split("_ba_")[1])] = float(z["depth_scale"])
+    sv = np.array([scales[i] for i in ids if i in scales])
+    err = np.linalg.norm(d, axis=1)
+    return (
+        1000 * err.mean(), 1000 * along.mean(), 1000 * lat.mean(), 100 * (sv.max() / sv.min() - 1), sc * sv.mean(),
+        1000 * base, 1000 * np.median(err), 100 * np.median(err) / spacing,
+    )
+
+
+METRICS = ["pos_err_mm", "pos_err_along_mm", "pos_err_sideways_mm", "scale_spread_pct", "mean_scale_x_alignment",
+           "baseline_mm", "pos_err_median_mm", "pos_err_median_pct_spacing"]
+
+
+def testsets(scene, mode):
+    with open(REPO / "local" / "testsets" / "replica" / scene / f"{mode}.yaml") as f:
+        return yaml.safe_load(f)
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("experiment", nargs="?", help="experiments/<name>.sh; one row per run instead of the level table")
     ap.add_argument("--out", type=Path, required=True, help="csv file")
     ap.add_argument("--levels", nargs="+", default=["000", "025", "050", "075", "100"])
     arms = ["gt_unimodal", "gt_unimodal_robust", "gt_maxmix", "gt_maxmix_robust"]
     ap.add_argument("--arms", nargs="+", default=arms)
     ap.add_argument("--repeat", type=int, default=0)
     ap.add_argument("--data", type=Path, default=lvars.REPLICA_DATA_DIR)
-    ap.add_argument("--runs", type=Path, default=lvars.REPLICA_EXP_DIR / "reconstruction" / "sparse")
+    ap.add_argument("--runs", type=Path, default=lvars.REPLICA_EXP_DIR / "reconstruction" / "sparse",
+                    help="sparse runs; an experiment reads the sibling directory of each of its modes")
     args = ap.parse_args()
+
+    if args.experiment:
+        exp = parse_experiment(REPO / "experiments" / f"{args.experiment}.sh")
+        rows = []
+        for scene in exp["SCENES"]:
+            gt = read_images_txt(args.data / scene / "rec" / "images.txt")
+            for mode in exp["MODES"]:
+                for set_id, imids in testsets(scene, mode).items():
+                    for arm in [Path(c).stem for c in exp["CONFIGS"]]:
+                        for r in range(exp["REPEATS"]):
+                            run = args.runs.parent / mode / scene / str(set_id) / f"{arm}_r{r}"
+                            m = run_metrics(run, gt, imids)
+                            if m is not None:
+                                rows.append([scene, mode, set_id, arm, r] + [f"{x:.4f}" for x in m])
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with open(args.out, "w", newline="") as f:
+            csv.writer(f).writerows([["scene", "mode", "set", "arm", "repeat"] + METRICS] + rows)
+        return
 
     agg = {}
     for p in args.levels:
@@ -92,32 +158,10 @@ def main():
                 gt = read_images_txt(args.data / scene / "rec" / "images.txt")
                 for arm in args.arms:
                     run = args.runs / scene / "0" / f"{arm}_r{args.repeat}"
-                    if not (run / "sparse" / "0" / "images.bin").exists():
-                        print(f"missing {run}")
-                        continue
-                    est = read_images_bin(run / "sparse" / "0" / "images.bin")
-                    ids = sorted(est)
-                    Ce = np.array([-est[i][0].T @ est[i][1] for i in ids])
-                    Cg = np.array([-gt[i][0].T @ gt[i][1] for i in ids])
-                    sc, R, t = umeyama(Ce, Cg)
-                    d = (sc * (R @ Ce.T).T + t) - Cg
-                    fwd = np.array([gt[i][0][2] for i in ids])  # optical axis in world
-                    along = np.abs((d * fwd).sum(1))
-                    lat = np.sqrt(np.maximum((d**2).sum(1) - along**2, 0))
-                    base = np.linalg.norm(Cg[1:] - Cg[:-1], axis=1).mean()
-                    # per-image depth scale from the last global dump
-                    scales = {}
-                    for f in sorted(glob.glob(f"{run}/diag/*_ba_*.npz")):
-                        z = np.load(f, allow_pickle=True)
-                        if str(z["ba_mode"]) == "global":
-                            scales[int(os.path.basename(f)[:-4].split("_ba_")[1])] = float(z["depth_scale"])
-                    sv = np.array([scales[i] for i in ids if i in scales])
-                    agg.setdefault((p, arm), []).append((
-                        1000 * np.linalg.norm(d, axis=1).mean(), 1000 * along.mean(), 1000 * lat.mean(),
-                        100 * (sv.max() / sv.min() - 1), sc * sv.mean(), 1000 * base,
-                    ))
-    header = ["level", "arm", "n_draws", "pos_err_mm", "pos_err_along_mm", "pos_err_sideways_mm", "scale_spread_pct",
-              "mean_scale_x_alignment", "baseline_mm"]
+                    m = run_metrics(run, gt, testsets(scene, "sparse")[0])
+                    if m is not None:
+                        agg.setdefault((p, arm), []).append(m)
+    header = ["level", "arm", "n_draws"] + METRICS
     rows = []
     print("level arm | camera position error mm (mean over draws): total, along view axis, sideways | per-image depth "
           "scale spread % (max/min-1) | mean(scale)*alignment scale | baseline mm")

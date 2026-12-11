@@ -179,7 +179,11 @@ class Extraction(BaseClass):
         print(f"Extracting {self.conf.depth} depth...")
         if any(s in self.extract for s in ["d", "depth"]):
             overwrite = True
-        depth_conf = load_cfg(extract_mono.CONFIG_DIR / f"{self.conf.depth}.yaml")
+        if self.conf.depth.startswith("gtdepth_"):  # shifted true depth: gtdepth's cache-only model, own <name>.h5
+            depth_conf = load_cfg(extract_mono.CONFIG_DIR / "gtdepth.yaml")
+            depth_conf.model.write_name = self.conf.depth
+        else:
+            depth_conf = load_cfg(extract_mono.CONFIG_DIR / f"{self.conf.depth}.yaml")
         depth_conf.dataset = OmegaConf.merge(self.conf.dataset, depth_conf.dataset)
 
         self.depth_dir, model = extract_mono.main(

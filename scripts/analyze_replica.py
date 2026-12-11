@@ -34,6 +34,10 @@ PAIRS += [("unimodal_cauchy", "maxmix_cauchy"), ("unimodal_filter", "maxmix_filt
 PAIRS += [("gt_" + a, "gt_" + b) for a, b in PAIRS]
 PAIRS += [("gt_unimodal", "gt_maxmix_lift"), ("gt_unimodal_robust", "gt_maxmix_robust_lift")]
 PAIRS += [("gt_maxmix", "gt_maxmix_lift"), ("gt_maxmix_robust", "gt_maxmix_robust_lift")]
+SHIFT_PAIRS = [("gt_unimodal_robust", "gt_maxmix_robust"), ("gt_unimodal_robust", "gt_masked_robust")]
+SHIFT_PAIRS += [("gt_unimodal_robust", "gt_maxmix_robust_lift"), ("gt_masked_robust", "gt_maxmix_robust")]
+SHIFT_PAIRS += [("gt_maxmix_robust", "gt_maxmix_robust_lift")]
+PAIRS += [(a + s, b + s) for s in ("", "_grow4", "_shrink4") for a, b in SHIFT_PAIRS if (a + s, b + s) not in PAIRS]
 LIFT_PLACES = ("init", "triangulate", "retriangulate")
 
 
@@ -570,7 +574,7 @@ def main():
             testsets = yaml.safe_load(open(path)) if path.exists() else {}
             z_ref = {k: z for (sc, m, _, _), o in runs.items() if (sc, m) == (scene, mode)
                      for k, z in zip(o["key"], o["z_ref"])}
-            for stem in [s for s in stems if s.endswith("_lift")]:
+            for stem in [s for s in stems if "_lift" in s]:  # also the shifted-depth lift arms, never _nolift
                 exp_dir = ReplicaDataset.default_exp_dir / "reconstruction" / mode / scene
                 per_run = [lift_dumps(exp_dir / str(set_id) / f"{stem}_r{r}", set_id)
                            for r in range(exp["REPEATS"]) for set_id in testsets]

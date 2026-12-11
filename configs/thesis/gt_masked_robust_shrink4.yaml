@@ -1,0 +1,21 @@
+# Masked depth factor (unimodal without depth on two-mode keypoints), robust loss and scale filter (pipeline defaults), integration off, exhaustive pairs, true depth with near surfaces shrunk by 4 px as the prior (3% sigma).
+reconstruction:
+  image:
+    normals:
+      flip_consistency: true
+    depth:
+      mixture: true
+      mixture_method: em
+      mixture_radius: 4
+      mixture_sig_floor: 0.01
+      mixture_sep_min: 0.03
+      prior_std_multiplier: 1.0  # gtdepth stores (0.03 d)^2: no inflation
+extractors:
+  depth: gtdepth_shrink4
+  normals: metric3dv2-nfc
+dataset:
+  resize_max: null
+ba:
+  depth_factor: masked
+integrate: false
+pairs_type: exhaustive

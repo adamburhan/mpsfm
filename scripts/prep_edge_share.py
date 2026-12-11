@@ -1,11 +1,12 @@
 """Derived Replica scenes for the edge-share experiment.
 
-Usage (inside the container, CPU only): python scripts/prep_edge_share.py [--overwrite]
+Usage (inside the container, CPU only): python scripts/prep_edge_share.py [--mode dense] [--levels 0.75] [--overwrite]
 
-Tracks are connected components of the cached sparse-set matches. Each derived scene <scene>_p<level>_s<seed> keeps
-T whole tracks, a share `level` of them drawn from the edge tracks and the rest from the other tracks, and gets:
-cache_dir/<derived>/ with filtered features and matches, links to the per-image caches and selection.json, and
-data/<derived> -> <scene>. The test-set directory local/testsets/replica/<derived> is a tracked symlink.
+Tracks are connected components of the cached matches of the mode's set. Each derived scene <scene>_p<level>_s<seed>
+(<scene>_<mode>_p<level>_s<seed> for a mode other than sparse) keeps T whole tracks, a share `level` of them drawn
+from the edge tracks and the rest from the other tracks, and gets: cache_dir/<derived>/ with filtered features and
+matches, links to the per-image caches (and to the shifted true depth gtdepth_*.h5 when written) and selection.json,
+and data/<derived> -> <scene>. The test-set directory local/testsets/replica/<derived> is a tracked symlink.
 """
 
 import argparse
@@ -33,11 +34,12 @@ THRESH = 0.05  # |delta log depth| between 4-neighbours that makes both pixels e
 FEATS = "feats-superpoint-nms4-n-6000-rmax1600.h5"
 MATCHES = "feats-superpoint-nms4-n-6000-rmax1600_matches-superpoint-lightglue_pairs.h5"
 LINKED = ["gtdepth.h5", "metric3dv2.h5", "skyseg.h5"]  # read-only once cached
+SHIFTED = "gtdepth_*.h5"  # scripts/write_gt_depth_replica.py --grow/--shrink; linked when present
 PER_KP_AXIS = {"keypoints": 0, "scores": 0, "descriptors": 1}
 
 
-def derived_name(scene, level, seed):
-    return f"{scene}_p{round(level * 100):03d}_s{seed}"
+def derived_name(scene, level, seed, mode=MODE):
+    return f"{scene}{'' if mode == MODE else '_' + mode}_p{round(level * 100):03d}_s{seed}"
 
 
 def edge_flags(kps, depth):
@@ -210,7 +212,7 @@ def write_derived(plan, keep, matches, src_dir, dst_dir, params):
             g.attrs.update(src[key].attrs)
             g.create_dataset("matches0", data=m0)
             g.create_dataset("matching_scores0", data=s0)
-    for name in LINKED:
+    for name in LINKED + sorted(f.name for f in src_dir.glob(SHIFTED)):
         os.symlink(Path("..") / src_dir.name / name, dst_dir / name)
     n_edge = sum(int(e[k].sum()) for e, k in zip(plan["edge"], keep))
     selection = dict(params)
@@ -227,12 +229,12 @@ def write_derived(plan, keep, matches, src_dir, dst_dir, params):
         json.dump(selection, f, indent=1)
 
 
-def print_table(scene, plan, stats):
+def print_table(scene, plan, stats, levels):
     pools = plan["pools"]
     print(f"\n{scene}: edge tracks {len(pools['edge'])}, other {len(pools['other'])}, mixed {pools['mixed']}, "
           f"invalid {pools['invalid']}, conflict {pools['conflict']}")
     print("level  kps/image min median  matches/pair min median  (averaged over seeds)")
-    for level in LEVELS:
+    for level in levels:
         s = np.mean([stats[(seed, level)] for seed in SEEDS], axis=0)
         print(f"{level:5.2f}  {s[0]:8.1f} {s[1]:6.1f}  {s[2]:16.1f} {s[3]:6.1f}")
 
@@ -246,22 +248,25 @@ def counts(keep, matches):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--mode", default=MODE, help="test-set yaml whose set SET_ID is derived")
+    ap.add_argument("--levels", nargs="+", type=float, default=LEVELS)
     args = ap.parse_args()
+    mode, levels = args.mode, args.levels
 
     from mpsfm.data_proc.replica import ReplicaDataset, ReplicaParser
 
     plans = {}
     for scene in SCENES:
         parser = ReplicaParser(scene)
-        with open(ReplicaDataset.testsets / scene / f"{MODE}.yaml") as f:
+        with open(ReplicaDataset.testsets / scene / f"{mode}.yaml") as f:
             imids = yaml.safe_load(f)[SET_ID]
         names = [parser.image_name(i) for i in imids]
         src = ReplicaDataset.default_cache_dir / scene
         plans[scene] = plan_scene(names, [parser.gt_depth(i) for i in imids], src / FEATS, src / MATCHES)
     short = [(s, len(p["pools"]["edge"]), len(p["pools"]["other"])) for s, p in plans.items()]
-    if any(e < round(T * max(LEVELS)) or o < T - round(T * min(LEVELS)) for _, e, o in short):
+    if any(e < round(T * max(levels)) or o < T - round(T * min(levels)) for _, e, o in short):
         sys.exit("pool too small for T=%d: %s" % (T, ", ".join(f"{s} edge {e} other {o}" for s, e, o in short)))
-    names = {(s, lv, sd): derived_name(s, lv, sd) for s in SCENES for lv in LEVELS for sd in SEEDS}
+    names = {(s, lv, sd): derived_name(s, lv, sd, mode) for s in SCENES for lv in levels for sd in SEEDS}
     missing = [d for d in names.values() if not (ReplicaDataset.testsets / d).is_dir()]
     if missing:
         sys.exit(f"missing test-set links in {ReplicaDataset.testsets}: {missing}")
@@ -286,13 +291,13 @@ def main():
                 continue
             shutil.rmtree(dst, ignore_errors=True)
             data.unlink(missing_ok=True)
-        params = {"scene": scene, "mode": MODE, "set": SET_ID, "level": level, "seed": seed, "tracks": T,
+        params = {"scene": scene, "mode": mode, "set": SET_ID, "level": level, "seed": seed, "tracks": T,
                   "radius_px": RADIUS, "thresh_log_depth": THRESH}
         write_derived(plan, keep, matches, cache / scene, dst, params)
         os.symlink(scene, data)
     for scene in SCENES:
-        stats = {(sd, lv): counts(*derived[(scene, lv, sd)]) for lv in LEVELS for sd in SEEDS}
-        print_table(scene, plans[scene], stats)
+        stats = {(sd, lv): counts(*derived[(scene, lv, sd)]) for lv in levels for sd in SEEDS}
+        print_table(scene, plans[scene], stats, levels)
 
 if __name__ == "__main__":
     main()
