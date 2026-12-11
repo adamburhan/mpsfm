@@ -82,7 +82,7 @@ def main():
     print("misread share per shift")
     for shift in dict.fromkeys(k[0] for k in keys):
         group = "misread_share_gtdepth" + ("" if shift == "none" else "_" + shift)
-        print(shift, fmt(mean(r.get(group) for r in labels)), "per scene", " ".join(fmt(r.get(group)) or "-" for r in labels))
+        print(shift, fmt(mean(r.get(group) for r in labels)), "per scene", " ".join(r.get(group) or "-" for r in labels))
     print()
     header = ["shift", "arm", "auc1_mean", "auc1_repeat_std", "missing"] + [f"auc1_{s}" for s in scenes]
     header += ["cam_err_median_pct_spacing", "err_median_misread", "err_median_read_ok", "misread_share"]
