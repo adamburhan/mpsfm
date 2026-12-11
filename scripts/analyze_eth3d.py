@@ -301,9 +301,9 @@ def binning(sets, arms, column, n_arm_cols):
             print(f"    {c} - {a}: " + "; ".join(line))
 
 
-def scene_images(scene, modes, out, dataset=None, parser_cls=None, config="thesis/maxmix"):
+def scene_images(scene, modes, out, dataset=None, parser_cls=None, config="thesis/maxmix", imids=None, tag=""):
     """Parser and mapper images of one scene: one mapper without mapping, so the prior and its fitted mixture of
-    every image of the modes' test sets. Dataset and parser default to ETH3D's."""
+    every image of the modes' test sets (or of imids, with its own tag). Dataset and parser default to ETH3D's."""
     # mpsfm imports after numpy: pycolmap loaded first makes matplotlib's ft2font abort
     from mpsfm.data_proc.eth3d import ETH3DDataset, ETH3DParser
     from mpsfm.sfm.mapper import MpsfmMapper
@@ -312,8 +312,8 @@ def scene_images(scene, modes, out, dataset=None, parser_cls=None, config="thesi
 
     dataset = dataset or ETH3DDataset
     parser = (parser_cls or ETH3DParser)(scene)
-    ref_imids = set()
-    for mode in modes:
+    ref_imids = set(imids or [])
+    for mode in [] if imids else modes:
         p = dataset.testsets / scene / f"{mode}.yaml"
         if p.exists():
             ref_imids |= {i for ims in yaml.safe_load(open(p)).values() for i in ims}
@@ -326,7 +326,7 @@ def scene_images(scene, modes, out, dataset=None, parser_cls=None, config="thesi
         conf=conf,
         references=[parser.rec.images[i].name for i in sorted(ref_imids)],
         cache_dir=dataset.default_cache_dir / scene,
-        sfm_outputs_dir=out / "sfm_tmp" / scene,
+        sfm_outputs_dir=out / "sfm_tmp" / scene / tag,
         scene_parser=parser,
         ref_imids=sorted(ref_imids),
     )

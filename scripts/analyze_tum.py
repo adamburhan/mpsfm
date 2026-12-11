@@ -136,6 +136,22 @@ def run_tracks(run_dir, set_id, w2c, K):
     return {k: (v if k in ("key", "track") else np.array(v)) for k, v in out.items()} if out["key"] else None
 
 
+def set_images(scene, exp, out, dataset, parser_cls, config):
+    """imid -> mapper image, from one mapper per test set: only the pairs within a set are matched in the cache."""
+    parser, images = None, {}
+    for mode in exp["MODES"]:
+        path = dataset.testsets / scene / f"{mode}.yaml"
+        if not path.exists():
+            continue
+        with open(path) as f:
+            testsets = yaml.safe_load(f)
+        for set_id, imids in testsets.items():
+            parser, ims = scene_images(scene, [mode], out, dataset, parser_cls, config, imids, f"{mode}_{set_id}")
+            images.update({i: ims[i] for i in imids})
+        print(f"{scene} {mode}: priors of {len(testsets)} sets loaded", flush=True)
+    return parser, images
+
+
 def collect(scene, mode, exp, dataset, parser, images):
     """Runs, mapper reads and both references of one (scene, mode)."""
     with open(dataset.testsets / scene / f"{mode}.yaml") as f:
@@ -153,7 +169,7 @@ def collect(scene, mode, exp, dataset, parser, images):
         hole = cv2.distanceTransform((sensor > 0).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
         px = np.floor(depth.kps).astype(int).clip(0, [sensor.shape[1] - 1, sensor.shape[0] - 1])
         kp[i] = {"read": depth.data_prior_at_kps(depth.kps), "valid": depth.valid_at_kps(depth.kps),
-                 "flagged": np.abs(lm[:, 1] - lm[:, 0]) > 1e-9,
+                 "flagged": depth.valid_at_kps(depth.kps) & (np.abs(lm[:, 1] - lm[:, 0]) > 1e-9),
                  "far": (edge[px[:, 1], px[:, 0]] > NEAR_PX) & (hole[px[:, 1], px[:, 0]] > NEAR_PX)}
     clean = {i: v["valid"] & ~v["flagged"] & v["far"] for i, v in kp.items()}
     runs, missing = {}, 0
@@ -328,9 +344,10 @@ def main():
     tables = defaultdict(list)
     with_holes = HOLES_CONFIG in exp["CONFIGS"]
     for scene in exp["SCENES"]:
-        parser, images = scene_images(scene, exp["MODES"], args.out, TUMDataset, TUMParser, MAPPER_CONFIG)
-        if with_holes:  # the hole candidates of every keypoint without a valid read, from a second mapper
-            _, images_h = scene_images(scene, exp["MODES"], args.out, TUMDataset, TUMParser, HOLES_CONFIG)
+        # with the hole option on, the rows of keypoints with a valid read are the same, so one mapper serves both
+        parser, images = set_images(scene, exp, args.out, TUMDataset, TUMParser,
+                                    HOLES_CONFIG if with_holes else MAPPER_CONFIG)
+        images_h = images
         for mode in exp["MODES"]:
             if not (TUMDataset.testsets / scene / f"{mode}.yaml").exists():
                 continue
