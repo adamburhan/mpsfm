@@ -246,11 +246,14 @@ def counts(keep, matches):
 
 
 def main():
+    global T
     ap = argparse.ArgumentParser()
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--mode", default=MODE, help="test-set yaml whose set SET_ID is derived")
     ap.add_argument("--levels", nargs="+", type=float, default=LEVELS)
+    ap.add_argument("--tracks", type=int, default=T, help="tracks per derived scene")
     args = ap.parse_args()
+    T = args.tracks
     mode, levels = args.mode, args.levels
 
     from mpsfm.data_proc.replica import ReplicaDataset, ReplicaParser
