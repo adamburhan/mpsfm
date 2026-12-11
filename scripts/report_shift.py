@@ -23,6 +23,8 @@ SHIFTS = ["_grow4", "_shrink4"]
 BASE, TWO = "gt_unimodal_robust", ["gt_maxmix_robust", "gt_maxmix_robust_lift"]
 
 
+LEAD = 2.0  # points at 1 degree
+
 def split(stem):
     """(shift, arm) of a config stem; shift "none" for the true depth."""
     for s in SHIFTS:
@@ -77,6 +79,11 @@ def main():
     scenes = list(dict.fromkeys(r["scene"] for r in pose))
     stats = {k: pose_stats([r for r in pose if split(r["config"]) == k]) for k in keys}
 
+    print("misread share per shift")
+    for shift in dict.fromkeys(k[0] for k in keys):
+        group = "misread_share_gtdepth" + ("" if shift == "none" else "_" + shift)
+        print(shift, fmt(mean(r.get(group) for r in labels)), "per scene", " ".join(fmt(r.get(group)) or "-" for r in labels))
+    print()
     header = ["shift", "arm", "auc1_mean", "auc1_repeat_std", "missing"] + [f"auc1_{s}" for s in scenes]
     header += ["cam_err_median_pct_spacing", "err_median_misread", "err_median_read_ok", "misread_share"]
     header += ["share_two_modes", "share_selected_right"]
@@ -106,6 +113,21 @@ def main():
             both = [s for s in scenes if s in base["scenes"] and s in other["scenes"]]
             pos = sum(other["scenes"][s] > base["scenes"][s] for s in both)
             print(f"{shift} {two} {diff:.2f} {fmt(units, 2) or '-'} {pos}/{len(both)}")
+
+    # the rule fixed before the runs: ahead of unimodal robust in every scene, and a lead at least LEAD points larger
+    # than the lead without a shift
+    print(f"\nshift arm lead lead_minus_lead_at_none scenes_ahead rule(all scenes ahead and lead gain >= {LEAD})")
+    for shift in [s for s in dict.fromkeys(k[0] for k in keys) if s != "none"]:
+        for two in TWO:
+            a, b = stats.get((shift, two)), stats.get((shift, BASE))
+            a0, b0 = stats.get(("none", two)), stats.get(("none", BASE))
+            if None in (a, b, a0, b0):
+                continue
+            lead, gain = a["mean"] - b["mean"], (a["mean"] - b["mean"]) - (a0["mean"] - b0["mean"])
+            both = [s for s in scenes if s in a["scenes"] and s in b["scenes"]]
+            ahead = sum(a["scenes"][s] > b["scenes"][s] for s in both)
+            met = ahead == len(both) and gain >= LEAD
+            print(f"{shift} {two} {lead:.2f} {gain:+.2f} {ahead}/{len(both)} {'met' if met else 'not met'}")
 
 
 if __name__ == "__main__":
