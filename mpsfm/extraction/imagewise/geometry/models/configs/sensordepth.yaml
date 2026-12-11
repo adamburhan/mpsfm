@@ -1,0 +1,10 @@
+dataset:
+    return_types:
+        - "image"
+model:
+    name: sensordepth
+    write_name: sensordepth
+    return_types:
+        - depth
+        - depth_variance
+        - valid

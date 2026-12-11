@@ -17,3 +17,7 @@ SCANNETPP_EXP_DIR = Path(ROOT, "local/benchmarks/scannetpp/experiments")
 REPLICA_DATA_DIR = Path(ROOT, "local/benchmarks/replica/data")
 REPLICA_CACHE_DIR = Path(ROOT, "local/benchmarks/replica/cache_dir")
 REPLICA_EXP_DIR = Path(ROOT, "local/benchmarks/replica/experiments")
+
+TUM_DATA_DIR = Path(ROOT, "local/benchmarks/tum/data")
+TUM_CACHE_DIR = Path(ROOT, "local/benchmarks/tum/cache_dir")
+TUM_EXP_DIR = Path(ROOT, "local/benchmarks/tum/experiments")

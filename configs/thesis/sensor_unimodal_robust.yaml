@@ -1,0 +1,15 @@
+# Unimodal depth factor, robust loss and scale filter (pipeline defaults), integration off, exhaustive pairs, sensor depth as the prior (Kinect noise model sigma, no floor).
+reconstruction:
+  image:
+    normals:
+      flip_consistency: true
+    depth:
+      depth_uncertainty: null  # sigma from sensordepth's depth_variance as stored: no relative floor
+      inherent_noise: 0.0  # and no absolute floor
+extractors:
+  depth: sensordepth
+  normals: metric3dv2-nfc
+dataset:
+  resize_max: null
+integrate: false
+pairs_type: exhaustive
