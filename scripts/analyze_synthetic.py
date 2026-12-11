@@ -31,7 +31,7 @@ def rot_deg(R):
     return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1.0, 1.0))))
 
 
-def pose_stats(rec, reg, parser, set_imids):
+def pose_stats(rec, reg, parser, spacing):
     """Scale of the similarity fit of the centres, centre errors in % of the set's mean frame spacing, and the
     relative rotation errors over all pairs of registered images (deg)."""
     ce = np.array([rec.images[i].cam_from_world.inverse().translation for i in reg])
@@ -39,8 +39,6 @@ def pose_stats(rec, reg, parser, set_imids):
     s, R, t = umeyama(ce, ct)
     # centres on a line land on the true line whatever rotation about it the fit picks
     err = np.linalg.norm(s * ce @ R.T + t - ct, axis=1)
-    cs = np.array([parser.pose(i).inverse().translation for i in set_imids])
-    spacing = np.linalg.norm(np.diff(cs, axis=0), axis=1).mean()
     Re = {i: rec.images[i].cam_from_world.rotation.matrix() for i in reg}
     Rt = {i: parser.pose(i).rotation.matrix() for i in reg}
     rot = [rot_deg(Re[j] @ Re[i].T @ (Rt[j] @ Rt[i].T).T) for a, i in enumerate(reg) for j in reg[a + 1:]]
@@ -125,6 +123,22 @@ def geometry_rows(head, o):
     return rows
 
 
+class OwnIds:
+    """The scene parser addressed by a model's own image ids."""
+
+    def __init__(self, parser, ids):
+        self.parser, self.ids = parser, ids
+
+    def pose(self, i):
+        return self.parser.pose(self.ids[i])
+
+    def camera(self, i):
+        return self.parser.camera(self.ids[i])
+
+    def gt_depth(self, i):
+        return self.parser.gt_depth(self.ids[i])
+
+
 def analyze_run(run_dir, set_imids, parser):
     """Pose numbers and observations of one run; None without a model."""
     import pycolmap
@@ -133,10 +147,19 @@ def analyze_run(run_dir, set_imids, parser):
     if not sparse.exists():
         return None
     rec = pycolmap.Reconstruction(sparse)
-    reg = [i for i in sorted(rec.reg_image_ids()) if i in set_imids]
+    cs = np.array([parser.pose(i).inverse().translation for i in set_imids])
+    spacing = np.linalg.norm(np.diff(cs, axis=0), axis=1).mean()
+    ids = {i: i for i in rec.images.keys()}
+    if rec.num_points3D() == 0 and (run_dir / "colmap" / "0").exists():
+        # the COLMAP arm: sparse/0 has the poses only, colmap/0 the points, with images numbered 1..N
+        by_name = {im.name: i for i, im in rec.images.items()}
+        rec = pycolmap.Reconstruction(run_dir / "colmap" / "0")
+        ids = {i: by_name[im.name] for i, im in rec.images.items()}
+    parser = OwnIds(parser, ids)
+    reg = [i for i in sorted(rec.reg_image_ids()) if ids[i] in set_imids]
     if len(reg) < 3:
         return {"n_reg": len(reg)}
-    s, cerr, rerr = pose_stats(rec, reg, parser, set_imids)
+    s, cerr, rerr = pose_stats(rec, reg, parser, spacing)
     lms = landmarks(rec, parser)
     obs, counts = observations(rec, reg, parser, s, last_global_dumps(run_dir / "diag"), lms)
     angles = np.array([v[2] for v in lms.values()])
