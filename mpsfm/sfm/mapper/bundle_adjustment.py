@@ -142,12 +142,20 @@ class Optimizer(BaseClass):
             p2Ds = np.array(image.get_observation_point2D_idxs())
             kps_with3D = image.keypoint_coordinates(p2Ds)
             valid = image.depth.valid_at_kps(kps_with3D)
+            hole = np.zeros(len(p2Ds), bool)
+            if self.conf.depth_factor == "maxmix" and image.depth.hole_modes is not None:
+                # keypoints without a valid read but with candidates from their disk's valid cells (mixture_holes)
+                hole = ~valid & image.depth.hole_modes[p2Ds]
+                valid = valid | hole
             kps_with3D = kps_with3D[valid]
             if depth_type == "update":
                 depths = image.depth.data_at_kps(kps_with3D)
             else:
                 depths = image.depth.data_prior_at_kps(kps_with3D)
             p2Ds = p2Ds[valid]
+            hole = hole[valid]
+            if hole.any():
+                depths[hole] = image.depth.mixture["modes"][p2Ds[hole], 0]  # the read of a hole row is mode 0
             p3Ds = image.point3D_ids(p2Ds)
             _, _, _, depth3d, _ = self.mpsfm_rec.project_image_3d_points(imid, p3Ds)
             mixture = image.depth.mixture_at_kps(p2Ds) if self.conf.depth_factor == "maxmix" else None
@@ -171,6 +179,9 @@ class Optimizer(BaseClass):
                 mask *= admit
             uncertainty_update = image.depth.uncertainty_update
             variances = np.array([uncertainty_update[pt2D_id] for pt2D_id in p2Ds])
+            if hole.any():
+                # the fitted sigma of mode 0, which the unimodal sigma below then reproduces
+                variances[hole] = (image.depth.mixture["sigmas"][p2Ds[hole], 0] * depths[hole]) ** 2
             if fixed_sigma is not None:
                 # linear-depth variance giving a constant log sigma, so every
                 # downstream consumer (params, magnitudes, degenerate-mixture
@@ -206,6 +217,7 @@ class Optimizer(BaseClass):
                     "variances": variances.copy(),
                     "d3d_pre": depth3d.copy(),
                     "in_ba": mask.copy().astype(bool),
+                    "hole": hole.copy(),
                     # the mixture the factor uses (overwritten sigmas), else the fitted one
                     "diag_mixture": (
                         mixture

@@ -39,6 +39,9 @@ MAPPER_CONFIG = "thesis/sensor_maxmix"
 PAIRS = [("unimodal", "maxmix"), ("unimodal", "masked"), ("masked", "maxmix"), ("unimodal_robust", "maxmix_robust")]
 PAIRS += [("unimodal_robust", "masked_robust"), ("unimodal_robust", "maxmix")]
 PAIRS = [("sensor_" + a, "sensor_" + b) for a, b in PAIRS]
+HOLES_CONFIG = "thesis/sensor_maxmix_holes"
+HOLE_PAIRS = [("sensor_maxmix", "sensor_maxmix_holes"), ("sensor_maxmix_robust", "sensor_maxmix_holes_robust")]
+HOLE_PAIRS += [("sensor_masked", "sensor_maxmix_holes")]
 REFS = ("triangulated", "sensor")
 SUBSETS = ("all", "flagged_wrong", "flagged_correct", "unflagged_wrong", "unflagged_correct")
 
@@ -175,6 +178,81 @@ def collect(scene, mode, exp, dataset, parser, images):
     return runs, kp, refs, missing
 
 
+def score(runs, ref):
+    """run -> (keys with a reference, landmark errors) with one scale per run."""
+    scored = {}
+    for run, (o, _) in runs.items():
+        idx = [j for j, k in enumerate(o["key"]) if k in ref]
+        if idx:
+            kk = [o["key"][j] for j in idx]
+            scored[run] = (kk, run_errors(o["z_cam"][idx], np.array([ref[k] for k in kk])))
+    return scored
+
+
+def subset_errors(head, scored, stems, sub, names, ref_name, repeats):
+    """Error rows per arm and subset; sub: key -> one bool per subset name."""
+    rows = []
+    for stem in stems:
+        for si, s in enumerate(names):
+            per_repeat = defaultdict(list)
+            for (st, r, _), (kk, e) in scored.items():
+                if st == stem:
+                    per_repeat[r].append(e[np.array([k in sub and sub[k][si] for k in kk], bool)])
+            per_repeat = {r: np.concatenate(v) for r, v in per_repeat.items()}
+            rows += error_rows(head + [stem, s, ref_name], per_repeat, repeats)
+    return rows
+
+
+def subset_paired(head, scored, pairs, sub, names, ref_name):
+    """Paired rows: the same key in the same repeat and set, second arm minus first."""
+    rows = []
+    for a, c in pairs:
+        d = defaultdict(list)
+        for (st, r, set_id), (ka, ea) in scored.items():
+            if st != a or (c, r, set_id) not in scored:
+                continue
+            kc, ec = scored[(c, r, set_id)]
+            ia, ic = match(ka, kc)
+            for si, s in enumerate(names):
+                m = np.array([ka[j] in sub and sub[ka[j]][si] for j in ia], bool)
+                d[s].append((ec[ic] - ea[ia])[m])
+        for s in names:
+            if d[s]:
+                x = np.concatenate(d[s])
+                rows.append(head + [a, c, s, ref_name, len(x)] + delta_stats(x))
+    return rows
+
+
+def selected(runs, stem, kp, ref, holes=False):
+    """Mode selection over the last global-BA dumps of one arm: per clear row (two modes, the reference within
+    LOG_THRESH of one), whether the winner is the right mode and whether the read is wrong. Rows with a valid read,
+    or with holes the rows the dump marks as hole rows; dump units to metres with one factor per image (median read
+    / obs_depths over its rows with a valid read)."""
+    right, wrong_read = [], []
+    for (st, r, set_id), (o, run_dir) in runs.items():
+        if st != stem:
+            continue
+        for imid, dump in last_global_dumps(run_dir / "diag").items():
+            if "modes" not in dump or (holes and "hole" not in dump):
+                continue
+            p2ds = dump["p2Ds"].astype(int)
+            keys_d = [(set_id, imid, int(p)) for p in p2ds]
+            read_d = kp[imid]["read"][p2ds]
+            ok = kp[imid]["valid"][p2ds] & (dump["obs_depths"] > 0)
+            rows_ok = dump["hole"].astype(bool) if holes else ok
+            has = np.array([k in ref for k in keys_d]) & rows_ok
+            if not ok.any() or not has.any():
+                continue
+            c = np.median(read_d[ok] / dump["obs_depths"][ok])
+            rows = {k: dump[k][has] for k in ("obs_depths", "d3d_post", "modes", "mode_sigmas", "mode_weights")}
+            z = np.array([ref[k] for k, h in zip(keys_d, has) if h])
+            f = selection(c, rows, z)
+            clear = f["two_modes"] & f["truth_in_modes"]
+            right.append(f["selected_right"][clear])
+            wrong_read.append((np.abs(np.log(np.maximum(read_d[has], 1e-9)) - np.log(z)) > LOG_THRESH)[clear])
+    return (np.concatenate(right), np.concatenate(wrong_read)) if right else (None, None)
+
+
 def analyze(scene, mode, exp, runs, kp, refs):
     """Rows of the label, error, paired and selection tables of one (scene, mode)."""
     stems = list(dict.fromkeys(s for s, _, _ in runs))
@@ -186,62 +264,55 @@ def analyze(scene, mode, exp, runs, kp, refs):
         flag = np.array([kp[k[1]]["flagged"][k[2]] for k in keys], bool)
         sub = dict(zip(keys, zip(*read_labels(read, flag, np.array([ref[k] for k in keys])).values())))
         labels.append([scene, mode, name] + [int(sum(v[i] for v in sub.values())) for i in range(len(SUBSETS))])
-        scored = {}
-        for (stem, r, set_id), (o, run_dir) in runs.items():
-            idx = [j for j, k in enumerate(o["key"]) if k in ref]
-            if idx:
-                kk = [o["key"][j] for j in idx]
-                scored[(stem, r, set_id)] = (kk, run_errors(o["z_cam"][idx], np.array([ref[k] for k in kk])))
-        for stem in stems:
-            for si, s in enumerate(SUBSETS):
-                per_repeat = defaultdict(list)
-                for (st, r, _), (kk, e) in scored.items():
-                    if st == stem:
-                        m = np.array([k in sub and sub[k][si] for k in kk], bool)
-                        per_repeat[r].append(e[m])
-                per_repeat = {r: np.concatenate(v) for r, v in per_repeat.items()}
-                errors += error_rows([scene, mode, stem, s, name], per_repeat, exp["REPEATS"])
-        for a, c in PAIRS:
-            d = defaultdict(list)
-            for (st, r, set_id), (ka, ea) in scored.items():
-                if st != a or (c, r, set_id) not in scored:
-                    continue
-                kc, ec = scored[(c, r, set_id)]
-                ia, ic = match(ka, kc)
-                for si, s in enumerate(SUBSETS):
-                    m = np.array([ka[j] in sub and sub[ka[j]][si] for j in ia], bool)
-                    d[s].append((ec[ic] - ea[ia])[m])
-            for s in SUBSETS:
-                if d[s]:
-                    x = np.concatenate(d[s])
-                    paired.append([scene, mode, a, c, s, name, len(x)] + delta_stats(x))
-        # mode selection of the max-mixture arms: dump units to metres with one factor per image
-        for stem in [s for s in stems if "maxmix" in s]:
-            right, wrong_read = [], []
-            for (st, r, set_id), (o, run_dir) in runs.items():
-                if st != stem:
-                    continue
-                for imid, dump in last_global_dumps(run_dir / "diag").items():
-                    keys_d = [(set_id, imid, int(p)) for p in dump["p2Ds"]]
-                    read_d = kp[imid]["read"][dump["p2Ds"].astype(int)]
-                    ok = kp[imid]["valid"][dump["p2Ds"].astype(int)] & (dump["obs_depths"] > 0)
-                    has = np.array([k in ref for k in keys_d]) & ok
-                    if "modes" not in dump or not has.any():
-                        continue
-                    c = np.median(read_d[ok] / dump["obs_depths"][ok])
-                    rows = {k: v[has] for k, v in dump.items() if k in ("obs_depths", "d3d_post", "modes",
-                                                                         "mode_sigmas", "mode_weights")}
-                    f = selection(c, rows, np.array([ref[k] for k, h in zip(keys_d, has) if h]))
-                    clear = f["two_modes"] & f["truth_in_modes"]
-                    right.append(f["selected_right"][clear])
-                    wrong_read.append((np.abs(np.log(read_d[has]) - np.log([ref[k] for k, h in zip(keys_d, has)
-                                                                            if h])) > LOG_THRESH)[clear])
-            if right:
-                right, wrong_read = np.concatenate(right), np.concatenate(wrong_read)
+        scored = score(runs, ref)
+        errors += subset_errors([scene, mode], scored, stems, sub, SUBSETS, name, exp["REPEATS"])
+        paired += subset_paired([scene, mode], scored, PAIRS, sub, SUBSETS, name)
+        for stem in [s for s in stems if "maxmix" in s]:  # the max-mixture arms' mode selection
+            right, wrong_read = selected(runs, stem, kp, ref)
+            if right is not None:
                 for split, m in (("all", np.ones(len(right), bool)), ("wrong_read", wrong_read),
                                  ("correct_read", ~wrong_read)):
                     sel.append([scene, mode, stem, name, split, int(m.sum()), share(right, m)])
     return labels, errors, paired, sel
+
+
+def hole_candidates(images, imids):
+    """(imid, p2d) -> fitted candidate depths (one or two) of every keypoint without a valid read that has some."""
+    out = {}
+    for i in imids:
+        depth = images[i].depth
+        if depth.hole_modes is None:
+            continue
+        for p in np.flatnonzero(depth.hole_modes):
+            m = depth.mixture["modes"][p]
+            out[(i, int(p))] = m if abs(np.log(m[1] / m[0])) > 1e-9 else m[:1]
+    return out
+
+
+def analyze_holes(scene, mode, exp, runs, kp, refs, holes):
+    """Hole keypoints with candidates: whether a candidate lies on the reference, their landmark errors (one / two
+    candidates) per arm, paired against the arms without hole factors, and the mode selection on two-candidate rows
+    of the hole arms."""
+    stems = list(dict.fromkeys(s for s, _, _ in runs))
+    hits, errors, paired, sel = [], [], [], []
+    keys = {k for o, _ in runs.values() for k in o["key"] if k[1:] in holes}
+    names = ("all", "one", "two")
+    for name in REFS:
+        ref = refs[name]
+        ks = sorted(k for k in keys if k in ref)
+        sub = {k: (True, len(holes[k[1:]]) == 1, len(holes[k[1:]]) == 2) for k in ks}
+        for n_cand in (1, 2):
+            kn = [k for k in ks if len(holes[k[1:]]) == n_cand]
+            hit = np.array([(np.abs(np.log(holes[k[1:]]) - np.log(ref[k])) < LOG_THRESH).any() for k in kn], bool)
+            hits.append([scene, mode, name, n_cand, len(kn), share(hit)])
+        scored = score(runs, ref)
+        errors += subset_errors([scene, mode], scored, stems, sub, names, name, exp["REPEATS"])
+        paired += subset_paired([scene, mode], scored, HOLE_PAIRS, sub, names, name)
+        for stem in [s for s in stems if "holes" in s]:
+            right, _ = selected(runs, stem, kp, ref, holes=True)
+            if right is not None:
+                sel.append([scene, mode, stem, name, "two_candidates", len(right), share(right)])
+    return hits, errors, paired, sel
 
 
 def main():
@@ -255,8 +326,11 @@ def main():
 
     args.out.mkdir(parents=True, exist_ok=True)
     tables = defaultdict(list)
+    with_holes = HOLES_CONFIG in exp["CONFIGS"]
     for scene in exp["SCENES"]:
         parser, images = scene_images(scene, exp["MODES"], args.out, TUMDataset, TUMParser, MAPPER_CONFIG)
+        if with_holes:  # the hole candidates of every keypoint without a valid read, from a second mapper
+            _, images_h = scene_images(scene, exp["MODES"], args.out, TUMDataset, TUMParser, HOLES_CONFIG)
         for mode in exp["MODES"]:
             if not (TUMDataset.testsets / scene / f"{mode}.yaml").exists():
                 continue
@@ -266,6 +340,12 @@ def main():
             for name, rows in zip(("labels", "errors", "paired", "selection"), analyze(scene, mode, exp, runs, kp,
                                                                                          refs)):
                 tables[name] += rows
+            if with_holes:
+                imids = sorted({k[1] for o, _ in runs.values() for k in o["key"]})
+                holes = hole_candidates(images_h, imids)
+                for name, rows in zip(("hole_hits", "hole_errors", "hole_paired", "hole_selection"),
+                                      analyze_holes(scene, mode, exp, runs, kp, refs, holes)):
+                    tables[name] += rows
     headers = {
         "labels": ["scene", "mode", "reference", "n_valid_read"] + [f"n_{s}" for s in SUBSETS[1:]],
         "errors": ["scene", "mode", "arm", "subset", "reference", "n", "err_median", "err_p90"]
@@ -274,6 +354,11 @@ def main():
                    "delta_mean"],
         "selection": ["scene", "mode", "arm", "reference", "read", "n", "share_selected_right"],
     }
+    if with_holes:
+        headers["hole_hits"] = ["scene", "mode", "reference", "n_candidates", "n", "share_candidate_on_reference"]
+        headers["hole_errors"] = headers["errors"]
+        headers["hole_paired"] = headers["paired"]
+        headers["hole_selection"] = headers["selection"]
     for name, header in headers.items():
         write_csv(args.out / f"{args.experiment}_tum_{name}.csv", header, tables[name])
         print("\n" + " ".join(header))

@@ -5,12 +5,14 @@ import numpy as np
 
 from mpsfm.baseclass import BaseClass
 from mpsfm.sfm.scene.image.mixins.priorutils import PriorUtils
-from mpsfm.sfm.scene.image.mixture import fit_mixture, fit_mixture_components
+from mpsfm.sfm.scene.image.mixture import fit_hole_modes, fit_mixture, fit_mixture_components
 from mpsfm.sfm.scene.image.utils import get_continuity_mask
 
 
 class Depth(BaseClass, PriorUtils):
     """Class for image depth."""
+
+    hole_modes = None  # per keypoint: candidates fitted for a keypoint without a valid read (mixture_holes)
 
     default_conf = {
         "inherent_noise": 0.02,
@@ -37,6 +39,10 @@ class Depth(BaseClass, PriorUtils):
         "mixture_em_iters": 30,
         "mixture_contour_dilation": 1,  # ramp-pixel exclusion band (components)
         "mixture_uniform_weights": True,
+        # keypoints without a valid read get candidates from the valid cells of their fitting disk, used only by the
+        # max-mixture factor in bundle adjustment; registration lifting, the per-image scale estimate, the truncation
+        # multiplier and the triangulator keep using valid reads only
+        "mixture_holes": False,
         "verbose": 0,
     }
 
@@ -192,6 +198,23 @@ class Depth(BaseClass, PriorUtils):
                 em_iters=self.conf.mixture_em_iters,
                 **common,
             )
+        if self.conf.mixture_holes:
+            holes = ~self.valid_at_kps(self.kps)
+            hm, hw, hs, has = fit_hole_modes(
+                self.data_prior,
+                self.uncertainty,
+                self.valid,
+                kps_scaled,
+                holes,
+                radius,
+                self.conf.mixture_wmin,
+                self.conf.mixture_sig_floor,
+                self.conf.mixture_sep_min,
+            )
+            rows = np.flatnonzero(holes)[has]
+            modes[rows], weights[rows], sigmas[rows] = hm[has], hw[has], hs[has]
+            self.hole_modes = np.zeros(len(self.kps), bool)
+            self.hole_modes[rows] = True
         self.set_mixture(modes, weights, sigmas)
         self.log(f"Mixture fitted at {candidates.sum()}/{len(candidates)} candidate kps", level=1)
 
@@ -223,6 +246,8 @@ class Depth(BaseClass, PriorUtils):
         modes = self.mixture["modes"][pt2D_ids]
         d = modes[:, 1].copy()
         d[np.abs(np.log(modes[:, 1].clip(1e-6, None)) - np.log(modes[:, 0].clip(1e-6, None))) <= 1e-9] = np.nan
+        if self.hole_modes is not None:
+            d[self.hole_modes[pt2D_ids]] = np.nan  # hole candidates are for bundle adjustment only
         return d
 
     def reset(self):

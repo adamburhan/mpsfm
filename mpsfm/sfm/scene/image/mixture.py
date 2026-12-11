@@ -135,6 +135,58 @@ def fit_mixture(
     return modes.astype(np.float64), weights.astype(np.float64), sigmas.astype(np.float64)
 
 
+def fit_hole_modes(depth_map, uncertainty_map, valid_map, kps_scaled, holes, radius, wmin, sig_floor, sep_min):
+    """Candidates for keypoints without a valid read, from the valid cells of their fitting disk.
+
+    The valid log depths are split in two at the largest spatially weighted between-group variance; two modes when
+    the group medians are sep_min apart and each group holds wmin of the weighted mass, else one mode at the median
+    of all; nothing with fewer than 3 valid cells. Mode 0 is the heavier group; with one group both columns hold it,
+    so the "real second mode" test stays false. Sigmas compose as in fit_mixture: the group's weighted spread
+    (floored) and its weighted mean calibrated log variance.
+
+    Returns (modes, weights, sigmas), each (M, 2), and has (M,) for the M keypoints where holes is true.
+    """
+    h, w = depth_map.shape
+    idx = np.flatnonzero(holes)
+    modes, weights, sigmas = np.ones((len(idx), 2)), np.ones((len(idx), 2)), np.ones((len(idx), 2))
+    has = np.zeros(len(idx), bool)
+    dv, du = _disk(radius)
+    sigma_s = max(radius / 2.0, _TINY)
+
+    def stats(y, sw, cal):
+        mean = (sw * y).sum() / sw.sum()
+        spread = np.sqrt((sw * (y - mean) ** 2).sum() / sw.sum())
+        return np.exp(np.median(y)), np.sqrt(max(spread, sig_floor) ** 2 + (sw * cal).sum() / sw.sum())
+
+    for n, i in enumerate(idx):
+        vv = int(np.clip(np.floor(kps_scaled[i, 1]), 0, h - 1)) + dv
+        uu = int(np.clip(np.floor(kps_scaled[i, 0]), 0, w - 1)) + du
+        inb = (vv >= 0) & (vv < h) & (uu >= 0) & (uu < w)
+        vvi, uui, dvi, dui = vv[inb], uu[inb], dv[inb], du[inb]
+        ok = valid_map[vvi, uui] & (depth_map[vvi, uui] > 0)
+        if ok.sum() < 3:
+            continue
+        d = depth_map[vvi[ok], uui[ok]].astype(np.float64)
+        order = np.argsort(np.log(d))
+        y, d = np.log(d)[order], d[order]
+        sw = np.exp(-(dvi[ok] ** 2 + dui[ok] ** 2) / (2.0 * sigma_s * sigma_s))[order]
+        cal = (uncertainty_map[vvi[ok], uui[ok]][order] / d**2).astype(np.float64)
+        cw, cwy = np.cumsum(sw), np.cumsum(sw * y)
+        w0, w1 = cw[:-1], cw[-1] - cw[:-1]
+        k = int(np.argmax(w0 * w1 * (cwy[:-1] / w0 - (cwy[-1] - cwy[:-1]) / w1) ** 2))
+        lo, hi = slice(0, k + 1), slice(k + 1, None)
+        has[n] = True
+        if abs(np.median(y[hi]) - np.median(y[lo])) >= sep_min and min(w0[k], w1[k]) / cw[-1] >= wmin:
+            groups = [lo, hi] if w0[k] >= w1[k] else [hi, lo]  # heavier group first
+            for j, g in enumerate(groups):
+                modes[n, j], sigmas[n, j] = stats(y[g], sw[g], cal[g])
+            weights[n] = (0.5, 0.5)
+        else:
+            modes[n], sigmas[n] = stats(y, sw, cal)
+            weights[n] = (1.0 - wmin, wmin)
+    return modes, weights, sigmas, has
+
+
 def _robust_stats(y, sw):
     """Spatially-weighted median and MAD-based sigma of log depths."""
     order = np.argsort(y)
