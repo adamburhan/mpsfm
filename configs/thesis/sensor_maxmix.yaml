@@ -1,4 +1,4 @@
-# Max-mixture depth factor, no robust loss, no scale filter, integration off, exhaustive pairs, sensor depth as the prior (Kinect noise model sigma, no floor).
+# Max-mixture depth factor, no robust loss, no scale filter, integration off, exhaustive pairs, sensor depth as the prior (sigma as stored with it, no floor).
 reconstruction:
   image:
     normals:

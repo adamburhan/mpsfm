@@ -1,4 +1,4 @@
-# Masked depth factor (unimodal without depth on two-mode keypoints), robust loss and scale filter (pipeline defaults), integration off, exhaustive pairs, sensor depth as the prior (Kinect noise model sigma, no floor).
+# Masked depth factor (unimodal without depth on two-mode keypoints), robust loss and scale filter (pipeline defaults), integration off, exhaustive pairs, sensor depth as the prior (sigma as stored with it, no floor).
 reconstruction:
   image:
     normals:

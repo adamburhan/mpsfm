@@ -2,10 +2,13 @@
 (<cache_dir>/<scene>/sensordepth.h5), for the sensor-depth BA arms (extractors.depth: sensordepth).
 
 Covers the union of frames over each scene's testset yamls. depth is metres (0 = missing), valid = depth > 0 and
-depth_variance = sigma_z(z)^2 with the Kinect axial noise model of Nguyen, Izadi and Lovell, "Modeling Kinect Sensor
-Noise for Improved 3D Reconstruction and Tracking", 3DIMPVT 2012, eq. 3: sigma_z = 0.0012 + 0.0019 (z - 0.4)^2 m
-(fitted for 0.5 to 2.75 m and 10 to 60 degrees). Missing pixels get the variance at z = 0; Depth._init marks them
-invalid anyway.
+depth_variance = sigma_z(z)^2 + (REL_SIGMA z)^2. sigma_z is the Kinect axial noise model of Nguyen, Izadi and Lovell,
+"Modeling Kinect Sensor Noise for Improved 3D Reconstruction and Tracking", 3DIMPVT 2012, eq. 3:
+sigma_z = 0.0012 + 0.0019 (z - 0.4)^2 m (fitted on a flat target for 0.5 to 2.75 m and 10 to 60 degrees). REL_SIGMA
+is what that model leaves out (registration to the colour image, timing): clean reads of one feature from two views
+of this sequence, moved with the true poses, differ with a per-read sigma of 0.45 to 0.66 % between 0.5 and 3 m
+against the model's 0.19 to 0.40 %, an excess of 0.40 to 0.56 % in quadrature, measured before any reconstruction
+was run. Missing pixels get the variance at z = 0; Depth._init marks them invalid anyway.
 
 Run inside the container (needs pycolmap for the scene parsers):
   python scripts/write_sensor_depth_tum.py            # all scenes, all modes
@@ -23,6 +26,9 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mpsfm.data_proc.tum import TUMDataset, TUMParser
+
+
+REL_SIGMA = 0.005  # relative error on top of the axial noise model
 
 
 def sigma_z(z):
@@ -60,7 +66,7 @@ def main():
                 depth = scene_parser.sensor_depth(imid).astype(np.float32)
                 grp = fd.create_group(name)
                 grp.create_dataset("depth", data=depth)
-                grp.create_dataset("depth_variance", data=sigma_z(depth) ** 2)
+                grp.create_dataset("depth_variance", data=sigma_z(depth) ** 2 + (REL_SIGMA * depth) ** 2)
                 grp.create_dataset("valid", data=depth > 0)
                 n_written += 1
         print(f"{scene}: {n_written}/{len(imids)} frames written to {out_dir / 'sensordepth.h5'}")
