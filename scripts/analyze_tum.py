@@ -29,7 +29,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from analyze_eth3d import delta_stats, scene_images  # noqa: E402
-from analyze_replica import LOG_THRESH, boundary_distance, last_global_dumps, match, observation_flags  # noqa: E402
+from analyze_replica import LOG_THRESH, boundary_distance, match, observation_flags  # noqa: E402
 from analyze_replica import reference, share, tri_angle, triangulate, write_csv  # noqa: E402
 from table import parse_experiment  # noqa: E402
 
@@ -239,6 +239,26 @@ def subset_paired(head, scored, pairs, sub, names, ref_name):
     return rows
 
 
+DUMP_KEYS = ("p2Ds", "obs_depths", "d3d_post", "modes", "mode_sigmas", "mode_weights", "hole")
+_dumps = {}
+
+
+def last_dumps(run_dir):
+    """imid -> the last global-BA dump of a run (analyze_replica.last_global_dumps), read once per run: newest files
+    first, and an image's older dumps are not opened."""
+    if run_dir not in _dumps:
+        out = {}
+        for f in sorted((run_dir / "diag").glob("*_ba_*.npz"), reverse=True):
+            imid = int(f.stem.split("_ba_")[1])
+            if imid in out:
+                continue
+            with np.load(f, allow_pickle=True) as d:
+                if str(d["ba_mode"]) == "global":
+                    out[imid] = {k: d[k] for k in DUMP_KEYS if k in d.files and d[k].shape != ()}
+        _dumps[run_dir] = out
+    return _dumps[run_dir]
+
+
 def selected(runs, stem, kp, ref, holes=False):
     """Mode selection over the last global-BA dumps of one arm: per clear row (two modes, the reference within
     LOG_THRESH of one), whether the winner is the right mode and whether the read is wrong. Rows with a valid read,
@@ -248,7 +268,7 @@ def selected(runs, stem, kp, ref, holes=False):
     for (st, r, set_id), (o, run_dir) in runs.items():
         if st != stem:
             continue
-        for imid, dump in last_global_dumps(run_dir / "diag").items():
+        for imid, dump in last_dumps(run_dir).items():
             if "modes" not in dump or (holes and "hole" not in dump):
                 continue
             p2ds = dump["p2Ds"].astype(int)
@@ -335,14 +355,31 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("experiment")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--modes", nargs="+", help="only these modes; the tables then carry them in their file names")
     args = ap.parse_args()
 
     exp = parse_experiment(REPO / "experiments" / f"{args.experiment}.sh")
+    suffix = ""
+    if args.modes:
+        exp["MODES"], suffix = args.modes, "_" + "_".join(args.modes)
     from mpsfm.data_proc.tum import TUMDataset, TUMParser
 
     args.out.mkdir(parents=True, exist_ok=True)
     tables = defaultdict(list)
     with_holes = HOLES_CONFIG in exp["CONFIGS"]
+    headers = {
+        "labels": ["scene", "mode", "reference", "n_valid_read"] + [f"n_{s}" for s in SUBSETS[1:]],
+        "errors": ["scene", "mode", "arm", "subset", "reference", "n", "err_median", "err_p90"]
+        + [f"err_median_r{r}" for r in range(exp["REPEATS"])],
+        "paired": ["scene", "mode", "first", "second", "subset", "reference", "n", "share_improved", "delta_median",
+                   "delta_mean"],
+        "selection": ["scene", "mode", "arm", "reference", "read", "n", "share_selected_right"],
+    }
+    if with_holes:
+        headers["hole_hits"] = ["scene", "mode", "reference", "n_candidates", "n", "share_candidate_on_reference"]
+        headers["hole_errors"] = headers["errors"]
+        headers["hole_paired"] = headers["paired"]
+        headers["hole_selection"] = headers["selection"]
     for scene in exp["SCENES"]:
         # with the hole option on, the rows of keypoints with a valid read are the same, so one mapper serves both
         parser, images = set_images(scene, exp, args.out, TUMDataset, TUMParser,
@@ -363,21 +400,10 @@ def main():
                 for name, rows in zip(("hole_hits", "hole_errors", "hole_paired", "hole_selection"),
                                       analyze_holes(scene, mode, exp, runs, kp, refs, holes)):
                     tables[name] += rows
-    headers = {
-        "labels": ["scene", "mode", "reference", "n_valid_read"] + [f"n_{s}" for s in SUBSETS[1:]],
-        "errors": ["scene", "mode", "arm", "subset", "reference", "n", "err_median", "err_p90"]
-        + [f"err_median_r{r}" for r in range(exp["REPEATS"])],
-        "paired": ["scene", "mode", "first", "second", "subset", "reference", "n", "share_improved", "delta_median",
-                   "delta_mean"],
-        "selection": ["scene", "mode", "arm", "reference", "read", "n", "share_selected_right"],
-    }
-    if with_holes:
-        headers["hole_hits"] = ["scene", "mode", "reference", "n_candidates", "n", "share_candidate_on_reference"]
-        headers["hole_errors"] = headers["errors"]
-        headers["hole_paired"] = headers["paired"]
-        headers["hole_selection"] = headers["selection"]
+            for name, header in headers.items():  # after every mode, so a time limit does not lose the finished ones
+                write_csv(args.out / f"{args.experiment}_tum_{name}{suffix}.csv", header, tables[name])
+            print(f"{scene} {mode}: tables written", flush=True)
     for name, header in headers.items():
-        write_csv(args.out / f"{args.experiment}_tum_{name}.csv", header, tables[name])
         print("\n" + " ".join(header))
         for row in tables[name]:
             if name != "errors" or row[3] in ("all", "flagged_wrong", "unflagged_correct"):
