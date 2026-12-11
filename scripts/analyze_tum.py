@@ -17,12 +17,16 @@ a reference) against the reference. Mode selection of the max-mixture arms from 
 """
 
 import argparse
+import os
 import sys
 from collections import defaultdict
 from pathlib import Path
 
-import cv2
-import numpy as np
+os.environ.setdefault("OMP_NUM_THREADS", "1")  # tiny matrices: threads only get in each other's way
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
 import yaml
 
 REPO = Path(__file__).resolve().parent.parent
@@ -102,37 +106,33 @@ def selection(c, dump, ref):
 # --- reading runs ---
 
 
-def run_tracks(run_dir, set_id, w2c, K):
-    """Per observation of a saved model: key, z_cam (depth in the estimated camera), the track as (imid, p2d, xy)
-    and z_trk (nan unless the track passes the gates), or None without a model."""
+def run_tracks(run_dir, set_id, w2c, K, xy, tri):
+    """Per observation of a saved model: key, z_cam (depth in the estimated camera), the track as ((imid, p2d), ...)
+    and z_trk (nan unless the track passes the gates), or None without a model. xy: imid -> keypoint coordinates;
+    tri: track -> track_depths, shared by the runs of a mode (the same tracks recur across arms and repeats)."""
     import pycolmap
 
     sparse = run_dir / "sparse" / "0"
     if not sparse.exists():
         return None
     rec = pycolmap.Reconstruction(sparse)
-    reg = [i for i in rec.reg_image_ids() if i in w2c]
-    if len(reg) < 3:
+    est = {i: rec.images[i].cam_from_world.matrix() for i in rec.reg_image_ids() if i in w2c}
+    if len(est) < 3:
         return None
-    depths, out = {}, defaultdict(list)
-    for imid in reg:
-        est = rec.images[imid].cam_from_world.matrix()
-        for p2d, pt in enumerate(rec.images[imid].points2D):
-            if not pt.has_point3D():
-                continue
-            pid = pt.point3D_id
-            track = [(el.image_id, el.point2D_idx, np.array(rec.images[el.image_id].points2D[el.point2D_idx].xy))
-                     for el in rec.points3D[pid].track.elements if el.image_id in w2c]
-            if pid not in depths:
-                depths[pid] = track_depths([t[2] for t in track], [w2c[t[0]] for t in track], K)
-            z = (est[:, :3] @ rec.points3D[pid].xyz + est[:, 3])[2]
+    out = defaultdict(list)
+    for pt in rec.points3D.values():
+        els = tuple((el.image_id, el.point2D_idx) for el in pt.track.elements if el.image_id in w2c)
+        if els not in tri:
+            tri[els] = track_depths([xy[i][p] for i, p in els], [w2c[i] for i, _ in els], K)
+        depths, X = tri[els], pt.xyz
+        for n, (imid, p2d) in enumerate(els):
+            z = (est[imid][:, :3] @ X + est[imid][:, 3])[2] if imid in est else -1.0
             if z <= 0:
                 continue
-            zt = depths[pid][[t[0] for t in track].index(imid)] if depths[pid] is not None else np.nan
             out["key"].append((set_id, imid, p2d))
             out["z_cam"].append(z)
-            out["z_trk"].append(zt)
-            out["track"].append(track)
+            out["z_trk"].append(depths[n] if depths is not None else np.nan)
+            out["track"].append(els)
     return {k: (v if k in ("key", "track") else np.array(v)) for k, v in out.items()} if out["key"] else None
 
 
@@ -168,27 +168,31 @@ def collect(scene, mode, exp, dataset, parser, images):
         edge = boundary_distance(sensor)
         hole = cv2.distanceTransform((sensor > 0).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
         px = np.floor(depth.kps).astype(int).clip(0, [sensor.shape[1] - 1, sensor.shape[0] - 1])
-        kp[i] = {"read": depth.data_prior_at_kps(depth.kps), "valid": depth.valid_at_kps(depth.kps),
+        kp[i] = {"read": depth.data_prior_at_kps(depth.kps), "valid": depth.valid_at_kps(depth.kps), "xy": depth.kps,
                  "flagged": depth.valid_at_kps(depth.kps) & (np.abs(lm[:, 1] - lm[:, 0]) > 1e-9),
                  "far": (edge[px[:, 1], px[:, 0]] > NEAR_PX) & (hole[px[:, 1], px[:, 0]] > NEAR_PX)}
     clean = {i: v["valid"] & ~v["flagged"] & v["far"] for i, v in kp.items()}
-    runs, missing = {}, 0
+    runs, missing, depths = {}, 0, {}
+    xy = {i: v["xy"] for i, v in kp.items()}
     for set_id in testsets:
         for stem in [Path(c).stem for c in exp["CONFIGS"]]:
             for r in range(exp["REPEATS"]):
                 run_dir = dataset.default_exp_dir / "reconstruction" / mode / scene / str(set_id) / f"{stem}_r{r}"
-                o = run_tracks(run_dir, set_id, w2c, K)
+                o = run_tracks(run_dir, set_id, w2c, K, xy, depths)
                 if o is None:
                     missing += 1
                 else:
                     runs[(stem, r, set_id)] = (o, run_dir)
+        print(f"{scene} {mode}: set {set_id} read", flush=True)
     tri = reference([{"key": [k for k, z in zip(o["key"], o["z_trk"]) if np.isfinite(z)],
                       "z_trk": o["z_trk"][np.isfinite(o["z_trk"])]} for o, _ in runs.values()])
-    sens = defaultdict(list)
+    sens, seen = defaultdict(list), {}  # seen: the same keypoint with the same track recurs across runs
     for o, _ in runs.values():
-        for (s, i, p), track in zip(o["key"], o["track"]):
-            others = [(xy, w2c[j], kp[j]["read"][q]) for j, q, xy in track if j != i and clean[j][q]]
-            sens[(s, i, p)] += transfer(next(xy for j, _, xy in track if j == i), w2c[i], K, others)
+        for (s, i, p), els in zip(o["key"], o["track"]):
+            if (i, p, els) not in seen:
+                others = [(xy[j][q], w2c[j], kp[j]["read"][q]) for j, q in els if j != i and clean[j][q]]
+                seen[(i, p, els)] = transfer(xy[i][p], w2c[i], K, others)
+            sens[(s, i, p)] += seen[(i, p, els)]
     refs = {"triangulated": {k: v[0] for k, v in tri.items() if v[1]},
             "sensor": {k: float(np.median(v)) for k, v in sens.items() if v}}
     return runs, kp, refs, missing
@@ -390,7 +394,7 @@ def main():
                 continue
             runs, kp, refs, missing = collect(scene, mode, exp, TUMDataset, parser, images)
             print(f"{scene} {mode}: {len(runs)} runs, {missing} missing; references: "
-                  + ", ".join(f"{n} {len(refs[n])}" for n in REFS))
+                  + ", ".join(f"{n} {len(refs[n])}" for n in REFS), flush=True)
             for name, rows in zip(("labels", "errors", "paired", "selection"), analyze(scene, mode, exp, runs, kp,
                                                                                          refs)):
                 tables[name] += rows
