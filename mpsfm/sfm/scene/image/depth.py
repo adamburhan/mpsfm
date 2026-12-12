@@ -255,6 +255,18 @@ class Depth(BaseClass, PriorUtils):
             d[self.hole_modes[pt2D_ids]] = np.nan  # hole candidates are for bundle adjustment only
         return d
 
+    def first_mode_at_kps(self, pt2D_ids):
+        """Depth of the first mixture mode at the given keypoint ids where it is fitted (mixture_pin false) and a
+        second mode exists, nan elsewhere (the read is the first candidate there). None if no mixture was set."""
+        d = self.second_mode_at_kps(pt2D_ids)
+        if d is None:
+            return None
+        d0 = np.full(len(d), np.nan)
+        if not self.conf.mixture_pin:  # a pinned first mode is the read
+            has = ~np.isnan(d)
+            d0[has] = self.mixture["modes"][np.asarray(pt2D_ids)[has], 0]
+        return d0
+
     def reset(self):
         """Reset the depth class to its initial state."""
         self.data_prior /= self.scale

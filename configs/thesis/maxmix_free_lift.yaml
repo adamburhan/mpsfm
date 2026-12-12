@@ -1,0 +1,24 @@
+# Max-mixture depth factor with both modes fitted (mode 0 not pinned to the read), two-mode keypoints lifted with the fitted mode the track's other views reproject better (other lifts, scale and dumps' obs_depths keep the read), no robust loss, no scale filter, integration off, exhaustive pairs.
+reconstruction:
+  image:
+    normals:
+      flip_consistency: true
+    depth:
+      mixture: true
+      mixture_method: em
+      mixture_radius: 4
+      mixture_sig_floor: 0.01
+      mixture_sep_min: 0.03
+      mixture_pin: false
+extractors:
+  depth: metric3dv2-nfc
+  normals: metric3dv2-nfc
+dataset:
+  resize_max: null
+ba:
+  depth_factor: maxmix
+  depth_loss_name: trivial
+  scale_filter: false
+integrate: false
+pairs_type: exhaustive
+lift_best_candidate: true

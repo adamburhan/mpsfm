@@ -50,31 +50,38 @@ class MpsfmTriangulator(BaseClass, ColmapTriangulatorWrapper):
         return self.conf.lift_best_candidate is True and self.conf.depth_factor == "maxmix"
 
     def _pick_lift(self, limid, ptid, xy, d, xyz, imids, ptids, cams_from_world, decisions):
-        """xyz lifted from the read, or from the second mode when the track's other views reproject it better."""
+        """At a two-mode keypoint, the lift from the first or the second mode, whichever the track's other views
+        reproject better; the first mode is the read xyz unless the fit is free (mixture_pin false)."""
         image = self.mpsfm_rec.images[limid]
         d_alt = image.depth.second_mode_at_kps(np.array([ptid]))
         if d_alt is None or np.isnan(d_alt[0]):
             return xyz
+        d0 = image.depth.first_mode_at_kps(np.array([ptid]))
         camera = self.mpsfm_rec.rec.cameras[image.camera_id]
-        alt = image.cam_from_world.inverse() * (
-            np.concatenate([camera.cam_from_img(xy), np.ones((xy.shape[0], 1))], -1) * d_alt[:, None]
-        )
+        ray = np.concatenate([camera.cam_from_img(xy), np.ones((xy.shape[0], 1))], -1)
+        alt = image.cam_from_world.inverse() * (ray * d_alt[:, None])
+        first = xyz if np.isnan(d0[0]) else image.cam_from_world.inverse() * (ray * d0[:, None])
         views = [
             (P.matrix(), self.mpsfm_rec.rec.cameras[self.mpsfm_rec.images[i].camera_id].calibration_matrix(),
              np.array(self.mpsfm_rec.images[i].points2D[p].xy))
             for i, p, P in zip(imids, ptids, cams_from_world)
             if i != limid
         ]
-        pick, err = lift_choice(np.vstack([xyz[0], alt[0]]), views)
+        pick, err = lift_choice(np.vstack([first[0], alt[0]]), views)
+        err_read = err[0] if first is xyz else lift_choice(np.vstack([xyz[0], xyz[0]]), views)[1][0]
         scale = image.depth.scale
-        decisions.append((limid, ptid, d[0, 0] / scale, d_alt[0] / scale, err[0], err[1], len(views), pick))
-        return alt if pick else xyz
+        d_first = d[0, 0] if np.isnan(d0[0]) else d0[0]
+        decisions.append((limid, ptid, d[0, 0] / scale, d_alt[0] / scale, err_read, err[1], len(views), pick,
+                          d_first / scale, err[0]))
+        return alt if pick else first
 
     @staticmethod
     def _dump_lifts(place, decisions):
         if decisions and diag.enabled():
             cols = np.array(decisions, dtype=float).T
+            # picked: 0 the first candidate offered (mode0: the read unless the fit is free), 1 the second mode
             names = ("imid", "p2d", "read", "mode2", "err_read", "err_mode2", "n_views", "picked")
+            names += ("mode0", "err_mode0")
             diag.dump(f"lift_{place}", **dict(zip(names, cols)))
 
     def _triangulate_image(self, imid, **kwargs) -> bool:
