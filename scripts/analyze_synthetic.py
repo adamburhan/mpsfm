@@ -4,19 +4,26 @@ Usage (inside the container): python scripts/analyze_synthetic.py <experiment> -
 
 The camera centres lie on one line, so a similarity fitted to them leaves the rotation about that line free and the
 depth of an aligned point in the true camera is wrong (scripts/analyze_replica.py). Here only the scale s of that fit
-is used: z_est = s * depth of the landmark in its own estimated camera, against z_ref = depth in the true camera of
-the track triangulated with the true poses. Everything but the read labels works from sparse/0 alone (COLMAP arm).
+is used: z_est = s * depth of the landmark in its own estimated camera. The reference is exact: each track gets the
+scene quad (scripts/make_box_scene.py, checked against the scene.json written with the images) that rays within
+SURF_RADIUS px of its keypoints hit in the most views, ties to the quad closest to the track triangulated with the
+true poses, and z_ref is the depth of that quad's plane along the keypoint's own ray. Tracks the true poses do not
+explain (REPROJ_GATE) and observations whose view shows no ray to the track's quad near the keypoint are dropped.
+Everything but the read labels works from sparse/0 alone (COLMAP arm).
 """
 
 import argparse
-from collections import defaultdict
+import json
+import sys
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
 
 # scripts/ is on sys.path when run as a script
+import make_box_scene as scene
 from analyze_replica import (
-    LOG_THRESH, REPO, REPROJ_GATE, last_global_dumps, observation_flags, share, surface_ok, tri_angle, triangulate,
+    LOG_THRESH, REPO, REPROJ_GATE, SURF_RADIUS, last_global_dumps, observation_flags, share, tri_angle, triangulate,
     umeyama, unit_factor, write_csv,
 )
 from prep_edge_share import edge_flags
@@ -24,7 +31,48 @@ from table import cal_error_auc, parse_experiment, read_yaml
 
 AUC_AT = [1, 3, 5]  # deg; from the per-pair errors the pipeline stores (it writes AUC at 1, 5, 20 itself)
 TRI_LOW = 2.0  # deg
-SUBSETS = ["all", "edge", "not_edge", "misread", "read_ok"]
+SUBSETS = ["all", "edge", "not_edge", "misread", "read_ok", "fronto", "slanted"]
+FRONTO = {("wall", "front")} | {(f"box{i}", "front") for i in range(len(scene.BOXES))}  # faces facing the cameras
+_MAPS = {}  # (images dir, true image id) -> ray-cast quad index map
+
+
+def scene_quads(rgb_dir):
+    """The scene's quads; exits if the scene.json next to the images differs from scripts/make_box_scene.py."""
+    meta = json.loads((Path(rgb_dir).resolve().parent / "scene.json").read_text())
+    keys = ("x", "front", "width", "height", "depth", "on")
+    got = [meta["wall_dist"], meta["wall_size"], meta["floor_size"], [[b[k] for k in keys] for b in meta["boxes"]],
+           [meta["intrinsics"][k] for k in ("w", "h", "fx", "fy", "cx", "cy")]]
+    want = [scene.WALL_DIST, list(scene.WALL_SIZE), list(scene.FLOOR_SIZE), [list(b) for b in scene.BOXES],
+            [scene.W, scene.H, scene.FX, scene.FY, scene.CX, scene.CY]]
+    if got != want:
+        sys.exit(f"{rgb_dir}: scene.json differs from the scene in scripts/make_box_scene.py")
+    return scene.quads()
+
+
+def near_quads(qmap, uv):
+    """Quads hit by rays within SURF_RADIUS px of the hloc pixel uv."""
+    h, w = qmap.shape
+    dv, du = np.mgrid[-SURF_RADIUS: SURF_RADIUS + 1, -SURF_RADIUS: SURF_RADIUS + 1]
+    disk = dv**2 + du**2 <= SURF_RADIUS**2
+    v, u = np.round(uv[1]).astype(int) + dv[disk], np.round(uv[0]).astype(int) + du[disk]
+    inb = (v >= 0) & (v < h) & (u >= 0) & (u < w)
+    return set(qmap[v[inb], u[inb]].tolist()) - {-1}
+
+
+def cam_to_world(w2c):
+    """4x4 camera-to-world of a 3x4 world-to-camera."""
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = w2c[:, :3].T, -w2c[:, :3].T @ w2c[:, 3]
+    return T
+
+
+def plane_depth(q, w2c, uv):
+    """z-depth of the plane of quad q (extended) along the rays K^-1 [u, v, 1] of the hloc pixels uv."""
+    _, _, p0, e1, e2, _ = q
+    n = np.cross(e1, e2)
+    c2w = cam_to_world(w2c)
+    d = np.c_[uv, np.ones(len(uv))] @ np.linalg.inv(scene.K).T @ c2w[:3, :3].T
+    return ((p0 - c2w[:3, 3]) @ n) / (d @ n)
 
 
 def rot_deg(R):
@@ -46,21 +94,32 @@ def pose_stats(rec, reg, parser, spacing):
 
 
 def landmarks(rec, parser):
-    """pid -> (point triangulated with the true poses, mean reprojection error, widest angle from the true centres)."""
+    """pid -> (point triangulated with the true poses, mean reprojection error, widest angle from the true centres,
+    the track's quad or -1)."""
     K = parser.camera(next(iter(rec.images.keys()))).calibration_matrix()
     w2c = {i: parser.pose(i).matrix() for i in rec.images.keys()}
     out = {}
     for pid, p3d in rec.points3D.items():
         ims = [el.image_id for el in p3d.track.elements]
-        xy = [np.array(rec.images[el.image_id].points2D[el.point2D_idx].xy) - 0.5 for el in p3d.track.elements]
-        X, reproj = triangulate(xy, [K @ w2c[i] for i in ims])  # hloc pixels (COLMAP xy - 0.5): the true camera's
-        out[pid] = (X, reproj, tri_angle(X, [-w2c[i][:, :3].T @ w2c[i][:, 3] for i in ims]))
+        # hloc pixels (COLMAP xy - 0.5): integer = pixel centre, as in the true camera
+        uv = np.array([rec.images[el.image_id].points2D[el.point2D_idx].xy for el in p3d.track.elements]) - 0.5
+        X, reproj = triangulate(uv, [K @ w2c[i] for i in ims])
+        votes = Counter(q for i, p in zip(ims, uv) for q in near_quads(parser.quad_map(i), p))
+        quad = -1
+        if votes:
+            top = [q for q, n in votes.items() if n == max(votes.values())]
+            z_tri = np.array([(w2c[i] @ np.append(X, 1.0))[2] for i in ims])
+            dist = [np.median(np.abs(np.log(np.abs([plane_depth(parser.quads[q], w2c[i], p[None])[0]
+                                                    for i, p in zip(ims, uv)]) / np.abs(z_tri)))) for q in top]
+            quad = top[int(np.argmin(dist))]
+        out[pid] = (X, reproj, tri_angle(X, [-w2c[i][:, :3].T @ w2c[i][:, 3] for i in ims]), quad)
     return out
 
 
 def observations(rec, reg, parser, s, dumps, lms):
-    """Per observation (registered image, keypoint with a 3D point) that passes the gates: err, edge label, and the
-    read flags (nan where the run has no dump row); also the number of observations and of gate drops."""
+    """Per observation (registered image, keypoint with a 3D point) that passes the gates: err against the exact
+    reference, edge label, reference quad, and the read flags (nan where the run has no dump row); also the number
+    of observations and of gate drops."""
     cols, counts = defaultdict(list), {"n_obs": 0, "drop_reproj": 0, "drop_surface": 0}
     for i in reg:
         cam = rec.images[i].cam_from_world.matrix()
@@ -71,16 +130,22 @@ def observations(rec, reg, parser, s, dumps, lms):
         p2ds = np.array([o[0] for o in obs])
         xy = np.array([rec.images[i].points2D[o[0]].xy for o in obs])
         z_est = s * np.array([(cam @ np.append(rec.points3D[pid].xyz, 1.0))[2] for _, pid in obs])
-        z_ref = np.array([(w2c @ np.append(lms[pid][0], 1.0))[2] for _, pid in obs])
-        reproj_ok = np.array([lms[pid][1] <= REPROJ_GATE for _, pid in obs]) & (z_ref > 0) & (z_est > 0)
+        z_tri = np.array([(w2c @ np.append(lms[pid][0], 1.0))[2] for _, pid in obs])
+        quad = np.array([lms[pid][3] for _, pid in obs])
+        qmap = parser.quad_map(i)
+        reproj_ok = np.array([lms[pid][1] <= REPROJ_GATE for _, pid in obs]) & (z_tri > 0) & (z_est > 0)
+        surf_ok = reproj_ok & np.array([q in near_quads(qmap, p) for q, p in zip(quad, xy - 0.5)])
+        z_ref = np.ones(len(obs))
+        for q in set(quad[surf_ok]):
+            z_ref[surf_ok & (quad == q)] = plane_depth(parser.quads[q], w2c, xy[surf_ok & (quad == q)] - 0.5)
+        surf_ok &= z_ref > 0
         gt = parser.gt_depth(i)
-        surf_ok = np.zeros(len(obs), bool)
-        surf_ok[reproj_ok] = surface_ok(gt, np.floor(xy[reproj_ok]).astype(int), z_ref[reproj_ok])
         counts["n_obs"] += len(obs)
         counts["drop_reproj"] += int((~reproj_ok).sum())
         counts["drop_surface"] += int((reproj_ok & ~surf_ok).sum())
         keep = surf_ok
         flags = {k: np.full(len(obs), np.nan) for k in ("misread", "two_modes", "truth_in_modes", "selected_right")}
+        flags["unit"] = np.full(len(obs), np.nan)  # dump-to-true depth factor
         d = dumps.get(i)
         if d is not None:
             row = {int(p): r for r, p in enumerate(d["p2Ds"])}
@@ -92,11 +157,18 @@ def observations(rec, reg, parser, s, dumps, lms):
                 if str(d["depth_factor"]) != "maxmix":
                     mix[1:] = [None, None]  # no mode selection in the factor: the modes are only a flag
                 f = observation_flags(c, d["obs_depths"][rows], z_ref[hit], d["d3d_post"][rows], *mix)
+                f["unit"] = np.full(len(rows), c)
                 for k in flags:
                     if k in f:
                         flags[k][np.flatnonzero(hit)] = f[k]
         cols["err"].append(np.abs(np.log(z_est[keep]) - np.log(z_ref[keep])))
+        cols["ref_shift"].append(np.abs(np.log(z_ref[keep]) - np.log(z_tri[keep])))
         cols["edge"].append(edge_flags(xy[keep] - 0.5, gt)[0])
+        cols["quad"].append(quad[keep])
+        cols["fronto"].append(np.array([parser.quads[q][:2] in FRONTO for q in quad[keep]], bool))
+        for k, v in (("imid", np.full(len(obs), i)), ("p2d", p2ds), ("z_ref", z_ref), ("z_est", z_est)):
+            cols[k].append(v[keep])
+        cols["uv"].append(xy[keep] - 0.5)
         for k, v in flags.items():
             cols[k].append(v[keep])
     out = {k: np.concatenate(v) for k, v in cols.items()}
@@ -107,7 +179,7 @@ def geometry_rows(head, o):
     rows = []
     m = o["misread"]
     sel = {"all": np.ones(len(o["err"]), bool), "edge": o["edge"], "not_edge": ~o["edge"], "misread": m == 1,
-           "read_ok": m == 0}
+           "read_ok": m == 0, "fronto": o["fronto"], "slanted": ~o["fronto"]}
     for name in SUBSETS:
         e = o["err"][sel[name]]
         row = head + [name, len(e)]
@@ -124,10 +196,18 @@ def geometry_rows(head, o):
 
 
 class OwnIds:
-    """The scene parser addressed by a model's own image ids."""
+    """The scene parser addressed by a model's own image ids, with the scene's quads."""
 
     def __init__(self, parser, ids):
         self.parser, self.ids = parser, ids
+        self.rgb_dir, self.quads = parser.rgb_dir, scene_quads(parser.rgb_dir)
+
+    def quad_map(self, i):
+        """Quad index hit by the ray through each pixel centre of image i (cached per true image)."""
+        key = (str(self.rgb_dir), self.ids[i])
+        if key not in _MAPS:
+            _MAPS[key] = scene.ray_cast(cam_to_world(self.pose(i).matrix()), self.quads)[1]
+        return _MAPS[key]
 
     def pose(self, i):
         return self.parser.pose(self.ids[i])
@@ -202,6 +282,7 @@ def main():
     pose_header += ["centre_err_median_pct", "centre_err_max_pct", "rot_err_median_deg", "rot_err_max_deg", "scale"]
     pose_header += ["n_obs", "share_drop_reproj", "share_drop_surface", "n_landmarks", "track_len_median"]
     pose_header += ["tri_angle_median_deg", f"share_tri_below_{TRI_LOW:g}deg", "has_dumps"]
+    pose_header += ["ref_vs_triangulated_median"]  # |log z_ref - log z of the track triangulated with true poses|
     geo_header = ["scene", "mode", "config", "repeat", "set", "subset", "n", "err_median", "err_mean", "err_q90"]
     geo_header += [f"share_err_gt_{LOG_THRESH}", "share_two_modes", "share_truth_in_modes", "share_selected_right"]
     pose, geo, bad, summary = [], [], [], defaultdict(list)
@@ -233,6 +314,7 @@ def main():
                         row += [c["n_obs"], f"{c['drop_reproj'] / n:.4f}", f"{c['drop_surface'] / n:.4f}"]
                         row += [res["n_landmarks"], f"{res['track_len']:g}", f"{res['tri_median']:.3f}"]
                         row += [f"{res['tri_low']:.4f}", int(not np.isnan(o["misread"]).all())]
+                        row += [f"{np.median(o['ref_shift']):.4f}" if len(o["ref_shift"]) else ""]
                         pose.append(row)
                         rows = geometry_rows(head, o)
                         geo += rows
