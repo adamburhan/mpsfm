@@ -1,6 +1,8 @@
-"""Pose and geometry accuracy of every run of a box-scene experiment (scripts/make_box_scene.py).
+"""Pose and geometry accuracy of every run of a box-scene experiment (scripts/make_box_scene.py), or of neighbouring
+Replica frames (scripts/prep_neighbour_sets_replica.py).
 
 Usage (inside the container): python scripts/analyze_synthetic.py <experiment> --out <dir> [--scenes boxes]
+    [--common <config A> <config B>] [--depth-reference]
 
 The camera centres lie on one line, so a similarity fitted to them leaves the rotation about that line free and the
 depth of an aligned point in the true camera is wrong (scripts/analyze_replica.py). Here only the scale s of that fit
@@ -9,7 +11,9 @@ scene quad (scripts/make_box_scene.py, checked against the scene.json written wi
 SURF_RADIUS px of its keypoints hit in the most views, ties to the quad closest to the track triangulated with the
 true poses, and z_ref is the depth of that quad's plane along the keypoint's own ray. Tracks the true poses do not
 explain (REPROJ_GATE) and observations whose view shows no ray to the track's quad near the keypoint are dropped.
-Everything but the read labels works from sparse/0 alone (COLMAP arm).
+A scene without a scene.json (real Replica), or every scene with --depth-reference, takes z_ref from the true depth
+map of the keypoint's view instead (depth_reference) and has no fronto / slanted subsets. Everything but the read
+labels works from sparse/0 alone (COLMAP arm).
 """
 
 import argparse
@@ -70,6 +74,38 @@ def cam_to_world(w2c):
     return T
 
 
+def depth_reference(depth, uv, z_tri):
+    """z_ref of a keypoint (hloc pixel uv) from the true depth map of its view: when the valid depths within
+    SURF_RADIUS px hold no jump above LOG_THRESH (sorted log depths), the bilinear depth at the keypoint (nearest pixel
+    if a neighbour is invalid); else the depths split at the jumps into surfaces, and the depth of the surface closest
+    to the track's true-pose triangulation z_tri at its pixel nearest the keypoint. 0 without a valid pixel."""
+    h, w = depth.shape
+    dv, du = np.mgrid[-SURF_RADIUS: SURF_RADIUS + 1, -SURF_RADIUS: SURF_RADIUS + 1]
+    disk = dv**2 + du**2 <= SURF_RADIUS**2
+    v, u = np.round(uv[1]).astype(int) + dv[disk], np.round(uv[0]).astype(int) + du[disk]
+    inb = (v >= 0) & (v < h) & (u >= 0) & (u < w)
+    v, u = v[inb], u[inb]
+    d = depth[v, u]
+    v, u, d = v[d > 0], u[d > 0], d[d > 0]
+    if not len(d):
+        return 0.0
+    ld = np.log(d)
+    order = np.argsort(ld)
+    jump = np.diff(ld[order]) > LOG_THRESH
+    if not jump.any():
+        x0, y0 = int(np.floor(uv[0])), int(np.floor(uv[1]))
+        if 0 <= x0 < w - 1 and 0 <= y0 < h - 1 and (depth[y0: y0 + 2, x0: x0 + 2] > 0).all():
+            fx, fy = uv[0] - x0, uv[1] - y0
+            c = depth[y0: y0 + 2, x0: x0 + 2]
+            return float((1 - fy) * ((1 - fx) * c[0, 0] + fx * c[0, 1]) + fy * ((1 - fx) * c[1, 0] + fx * c[1, 1]))
+        return float(d[np.argmin((u - uv[0]) ** 2 + (v - uv[1]) ** 2)])
+    label = np.empty(len(d), int)
+    label[order] = np.r_[0, np.cumsum(jump)]
+    near = min(range(label.max() + 1), key=lambda c: np.abs(ld[label == c] - np.log(z_tri)).min())
+    on = label == near
+    return float(d[on][np.argmin((u[on] - uv[0]) ** 2 + (v[on] - uv[1]) ** 2)])
+
+
 def plane_depth(q, w2c, uv):
     """z-depth of the plane of quad q (extended) along the rays K^-1 [u, v, 1] of the hloc pixels uv."""
     _, _, p0, e1, e2, _ = q
@@ -108,7 +144,7 @@ def landmarks(rec, parser):
         # hloc pixels (COLMAP xy - 0.5): integer = pixel centre, as in the true camera
         uv = np.array([rec.images[el.image_id].points2D[el.point2D_idx].xy for el in p3d.track.elements]) - 0.5
         X, reproj = triangulate(uv, [K @ w2c[i] for i in ims])
-        votes = Counter(q for i, p in zip(ims, uv) for q in near_quads(parser.quad_map(i), p))
+        votes = Counter(q for i, p in zip(ims, uv) for q in near_quads(parser.quad_map(i), p)) if parser.quads else {}
         quad = -1
         if votes:
             top = [q for q, n in votes.items() if n == max(votes.values())]
@@ -136,14 +172,19 @@ def observations(rec, reg, parser, s, dumps, lms):
         z_est = s * np.array([(cam @ np.append(rec.points3D[pid].xyz, 1.0))[2] for _, pid in obs])
         z_tri = np.array([(w2c @ np.append(lms[pid][0], 1.0))[2] for _, pid in obs])
         quad = np.array([lms[pid][3] for _, pid in obs])
-        qmap = parser.quad_map(i)
         reproj_ok = np.array([lms[pid][1] <= REPROJ_GATE for _, pid in obs]) & (z_tri > 0) & (z_est > 0)
-        surf_ok = reproj_ok & np.array([q in near_quads(qmap, p) for q, p in zip(quad, xy - 0.5)])
-        z_ref = np.ones(len(obs))
-        for q in set(quad[surf_ok]):
-            z_ref[surf_ok & (quad == q)] = plane_depth(parser.quads[q], w2c, xy[surf_ok & (quad == q)] - 0.5)
-        surf_ok &= z_ref > 0
         gt = parser.gt_depth(i)
+        if parser.quads:
+            qmap = parser.quad_map(i)
+            surf_ok = reproj_ok & np.array([q in near_quads(qmap, p) for q, p in zip(quad, xy - 0.5)])
+            z_ref = np.ones(len(obs))
+            for q in set(quad[surf_ok]):
+                z_ref[surf_ok & (quad == q)] = plane_depth(parser.quads[q], w2c, xy[surf_ok & (quad == q)] - 0.5)
+        else:
+            z_ref = np.array([depth_reference(gt, p, z) if ok else 1.0
+                              for p, z, ok in zip(xy - 0.5, z_tri, reproj_ok)])
+            surf_ok = reproj_ok.copy()
+        surf_ok &= z_ref > 0
         counts["n_obs"] += len(obs)
         counts["drop_reproj"] += int((~reproj_ok).sum())
         counts["drop_surface"] += int((reproj_ok & ~surf_ok).sum())
@@ -169,7 +210,8 @@ def observations(rec, reg, parser, s, dumps, lms):
         cols["ref_shift"].append(np.abs(np.log(z_ref[keep]) - np.log(z_tri[keep])))
         cols["edge"].append(edge_flags(xy[keep] - 0.5, gt)[0])
         cols["quad"].append(quad[keep])
-        cols["fronto"].append(np.array([fronto(parser.quads[q]) for q in quad[keep]], bool))
+        if parser.quads:
+            cols["fronto"].append(np.array([fronto(parser.quads[q]) for q in quad[keep]], bool))
         for k, v in (("imid", np.full(len(obs), i)), ("p2d", p2ds), ("z_ref", z_ref), ("z_est", z_est),
                      ("true_imid", np.full(len(obs), parser.ids[i])), ("pid", np.array([pid for _, pid in obs]))):
             cols[k].append(v[keep])
@@ -184,8 +226,10 @@ def geometry_rows(head, o):
     rows = []
     m = o["misread"]
     sel = {"all": np.ones(len(o["err"]), bool), "edge": o["edge"], "not_edge": ~o["edge"], "misread": m == 1,
-           "read_ok": m == 0, "fronto": o["fronto"], "slanted": ~o["fronto"]}
-    for name in SUBSETS:
+           "read_ok": m == 0}
+    if "fronto" in o:
+        sel.update(fronto=o["fronto"], slanted=~o["fronto"])
+    for name in [n for n in SUBSETS if n in sel]:
         e = o["err"][sel[name]]
         row = head + [name, len(e)]
         if len(e):
@@ -201,11 +245,12 @@ def geometry_rows(head, o):
 
 
 class OwnIds:
-    """The scene parser addressed by a model's own image ids, with the scene's quads."""
+    """The scene parser addressed by a model's own image ids, with the scene's quads (None: depth-map reference)."""
 
-    def __init__(self, parser, ids):
-        self.parser, self.ids = parser, ids
-        self.rgb_dir, self.quads = parser.rgb_dir, scene_quads(parser.rgb_dir)
+    def __init__(self, parser, ids, depth_ref=False):
+        self.parser, self.ids, self.rgb_dir = parser, ids, parser.rgb_dir
+        has_scene = (Path(parser.rgb_dir).resolve().parent / "scene.json").exists()
+        self.quads = scene_quads(parser.rgb_dir) if has_scene and not depth_ref else None
 
     def quad_map(self, i):
         """Quad index hit by the ray through each pixel centre of image i (cached per true image)."""
@@ -224,7 +269,7 @@ class OwnIds:
         return self.parser.gt_depth(self.ids[i])
 
 
-def analyze_run(run_dir, set_imids, parser):
+def analyze_run(run_dir, set_imids, parser, depth_ref=False):
     """Pose numbers and observations of one run; None without a model."""
     import pycolmap
 
@@ -240,7 +285,7 @@ def analyze_run(run_dir, set_imids, parser):
         by_name = {im.name: i for i, im in rec.images.items()}
         rec = pycolmap.Reconstruction(run_dir / "colmap" / "0")
         ids = {i: by_name[im.name] for i, im in rec.images.items()}
-    parser = OwnIds(parser, ids)
+    parser = OwnIds(parser, ids, depth_ref)
     reg = [i for i in sorted(rec.reg_image_ids()) if ids[i] in set_imids]
     if len(reg) < 3:
         return {"n_reg": len(reg)}
@@ -307,6 +352,8 @@ def main():
     ap.add_argument("experiment")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--scenes", nargs="+")
+    ap.add_argument("--depth-reference", action="store_true", help="z_ref from the true depth maps also where the "
+                    "scene has a scene.json")
     ap.add_argument("--common", nargs=2, metavar="CONFIG", help="two config stems: <experiment>_common.csv on the "
                     "keypoints both keep")
     args = ap.parse_args()
@@ -334,7 +381,7 @@ def main():
                         run_dir = run_dir / f"{stem}_r{r}"
                         head = [scene, mode, stem, r, set_id]
                         auc, ok = aucs(run_dir, len(imids))
-                        res = analyze_run(run_dir, set(imids), parser)
+                        res = analyze_run(run_dir, set(imids), parser, args.depth_reference)
                         status = "missing" if res is None else "ok" if ok else "failed"
                         if status != "ok":
                             bad.append(head + [status])
@@ -390,19 +437,25 @@ def common_summary(args, exp, stems, kept):
     write_csv(args.out / f"{args.experiment}_common.csv", header, rows)
     print(f"\ncommon keypoints of {' and '.join(args.common)}: mean over repeats and scenes; median triangulation "
           f"angle deg | AUC@5 | all: n, median err %, share > {100 * LOG_THRESH:g} % | edge: n, median err %, share")
+    def line(sel):
+        def mean(sub, col, k=1.0, digits=2):
+            vals = [float(rw[col]) * k for rw in sel[sub] if rw[col] != ""]
+            return f"{np.mean(vals):.{digits}f}" if vals else "-"
+
+        return f"{mean('all', 11)} | {mean('all', 12)} | " + " | ".join(
+            f"{mean(sub, 6, digits=0):>5s} {mean(sub, 7, 100)} {mean(sub, 8, 100)}" for sub in ("all", "edge"))
+
     for mode in exp["MODES"]:
         print(f"{mode}:")
         for stem in stems:
             sel = {sub: [rw for rw in rows if rw[1:3] == [mode, stem] and rw[5] == sub] for sub in ("all", "edge")}
             if not sel["all"]:
                 continue
-
-            def mean(sub, col, k=1.0, digits=2):
-                vals = [float(rw[col]) * k for rw in sel[sub] if rw[col] != ""]
-                return f"{np.mean(vals):.{digits}f}" if vals else "-"
-
-            print(f"  {stem:28s} {mean('all', 11)} | {mean('all', 12)} | " + " | ".join(
-                f"{mean(sub, 6, digits=0):>5s} {mean(sub, 7, 100)} {mean(sub, 8, 100)}" for sub in ("all", "edge")))
+            print(f"  {stem:28s} {line(sel)}")
+            groups = sorted({(rw[0], rw[4]) for rw in sel["all"]})
+            for g in groups if len(groups) > 1 else []:  # per scene and set, when there are several
+                part = {k: [rw for rw in v if (rw[0], rw[4]) == g] for k, v in sel.items()}
+                print(f"    {f'{g[0]} set {g[1]}':26s} {line(part)}")
     if missing:
         print(f"no common set (a run of {' or '.join(args.common)} missing): " + ", ".join(map(str, missing)))
 
