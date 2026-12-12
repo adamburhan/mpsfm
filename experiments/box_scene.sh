@@ -9,3 +9,4 @@ CONFIGS=(thesis/colmap
     thesis/unimodal_robust thesis/masked_robust thesis/maxmix_robust thesis/maxmix_robust_lift)
 REPEATS=3
 DIAG=1
+NO_MASKS=1 # no sky: the sky mask takes the plain wall for sky

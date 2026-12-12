@@ -22,12 +22,15 @@ parser.add_argument("-o", "--overwrite", action="store_true", help="Overwrite ex
 parser.add_argument("--save_sparse", action="store_true", help="Write colmap-format sparse model to sparse/0")
 parser.add_argument("--repeat", type=int, default=0, help="Repeat index, separates repeated runs on disk")
 parser.add_argument("--diag", action="store_true", help="Store bundle-adjustment dumps in <output dir>/diag")
+parser.add_argument("--no-masks", action="store_true", help="No masks on the depth prior (default: the sky mask)")
 parser.add_argument("-s", "--scene", type=str)
 parser.add_argument("-m", "--mode", type=str, default="minimal")
 
 args, _ = parser.parse_known_args()
 conf = load_cfg(gvars.SFM_CONFIG_DIR / f"{args.conf}.yaml")
 conf = OmegaConf.create(conf)
+if args.no_masks:
+    conf.masks = []
 
 experiment = get_test(args.dataset).init_with_parser(conf, args)
 experiment()
