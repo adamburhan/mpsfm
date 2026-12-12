@@ -22,10 +22,10 @@ import numpy as np
 
 ARMS = {  # config -> (label, colour, marker)
     "colmap": ("COLMAP (no depth)", "0.5", "x"),
-    "gt_unimodal_robust": ("unimodal robust", "#009E73", "s"),
-    "gt_masked": ("masked", "#0072B2", "o"),
-    "gt_maxmix_robust_free_lift": ("unpinned robust + lift", "#CC79A7", "^"),
-    "gt_maxmix_free_lift": ("unpinned + lift", "#D55E00", "D"),
+    "gt_unimodal_robust": ("Unimodal, robust", "#009E73", "s"),
+    "gt_masked": ("Masked", "#0072B2", "o"),
+    "gt_maxmix_robust_free_lift": ("Max-mixture, robust", "#CC79A7", "^"),
+    "gt_maxmix_free_lift": ("Max-mixture", "#D55E00", "D"),
 }
 PANELS = [  # (subset, column, factor, title, y label)
     ("edge", "err_median", 100, "edge keypoints", "median depth error [%]"),
