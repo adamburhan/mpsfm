@@ -19,22 +19,25 @@ def _disk(r):
     return dv[m], du[m]
 
 
-def _weighted_em(y, sw, mu0, sig_floor, wmin, sep_min, max_iter):
-    """Anchored, spatially-weighted 2-comp 1D EM in LOG depth. mu0 fixed.
+def _weighted_em(y, sw, mu0, sig_floor, wmin, sep_min, max_iter, pin=True):
+    """Anchored, spatially-weighted 2-comp 1D EM in LOG depth. mu0 fixed (pin),
+    or started at the anchor and updated like mu1 (free).
 
-    Returns (mu1, s0, s1, w0, w1, r1) in log space, where r1 are the final
+    Returns (mu0, mu1, s0, s1, w0, w1, r1) in log space, where r1 are the final
     mode-1 responsibilities (for calibrated-uncertainty fusion). Collapses to
-    unimodal (mu1 = mu0, w1 = wmin) when the patch is flat / undersampled, or
-    when the fitted second mode is unsupported or too close to the anchor.
+    unimodal at the anchor (mu0 = mu1 = anchor, w1 = wmin) when the patch is
+    flat / undersampled, or when a fitted mode is unsupported (mode 1; with
+    free also mode 0) or the two are too close.
     """
     if y.size < 2:
-        return mu0, sig_floor, sig_floor, 1.0 - wmin, wmin, np.zeros_like(y)
+        return mu0, mu0, sig_floor, sig_floor, 1.0 - wmin, wmin, np.zeros_like(y)
     W = max(sw.sum(), _TINY)
     ybar = (sw * y).sum() / W
     yvar = (sw * (y - ybar) ** 2).sum() / W
     s_init = max(np.sqrt(yvar), sig_floor)
     if yvar < sig_floor * sig_floor:  # flat patch -> unimodal
-        return mu0, s_init, s_init, 1.0 - wmin, wmin, np.zeros_like(y)
+        return mu0, mu0, s_init, s_init, 1.0 - wmin, wmin, np.zeros_like(y)
+    anchor = mu0
 
     mu1 = y[np.argmax(np.abs(y - mu0))]  # farthest sample seeds mode 1
     s0 = s1 = s_init
@@ -47,14 +50,16 @@ def _weighted_em(y, sw, mu0, sig_floor, wmin, sep_min, max_iter):
         r0, r1 = g0 / den, g1 / den
         n0, n1 = (sw * r0).sum(), (sw * r1).sum()
         p0, p1 = n0 / W, n1 / W
-        mu1 = (sw * r1 * y).sum() / max(n1, _TINY)  # mu0 stays fixed
+        mu1 = (sw * r1 * y).sum() / max(n1, _TINY)  # mu0 stays fixed when pinned
+        if not pin:
+            mu0 = (sw * r0 * y).sum() / max(n0, _TINY)
         s0 = max(np.sqrt((sw * r0 * (y - mu0) ** 2).sum() / max(n0, _TINY)), sig_floor)
         s1 = max(np.sqrt((sw * r1 * (y - mu1) ** 2).sum() / max(n1, _TINY)), sig_floor)
 
-    # joint gate: keep the second mode only if supported AND separated
-    if p1 < wmin or abs(mu1 - mu0) < sep_min:
-        return mu0, s0, s0, 1.0 - wmin, wmin, np.zeros_like(y)
-    return mu1, s0, s1, p0, p1, r1
+    # joint gate: keep the second mode only if supported AND separated (free: both modes supported)
+    if p1 < wmin or (not pin and p0 < wmin) or abs(mu1 - mu0) < sep_min:
+        return anchor, anchor, s0, s0, 1.0 - wmin, wmin, np.zeros_like(y)
+    return mu0, mu1, s0, s1, p0, p1, r1
 
 
 def fit_mixture(
@@ -70,6 +75,7 @@ def fit_mixture(
     sep_min=0.1,
     em_iters=30,
     uniform_weights=True,
+    pin=True,
 ):
     """Fit K=2 log-depth mixtures at keypoints.
 
@@ -81,6 +87,8 @@ def fit_mixture(
         anchor_depths: (N,) committed depth at the keypoints (bilinear prior);
             becomes mode 0.
         candidates: (N,) bool; non-candidates get a degenerate K=1-style stack.
+        pin: mode 0 is the anchor; else both modes are fitted clusters, mode 0
+            the one started at the anchor (a collapsed fit keeps the anchor).
 
     Returns (modes, weights, sigmas), each (N, 2):
         modes in absolute linear depth, sigmas in log space fusing the EM
@@ -114,7 +122,7 @@ def fit_mixture(
         mu0 = np.log(anchor[i])
         sw = np.exp(-(dvi * dvi + dui * dui) / (2.0 * sigma_s * sigma_s))
         y = np.log(dpatch)
-        mu1, s0, s1, p0, p1, r1 = _weighted_em(y, sw, mu0, sig_floor, wmin, sep_min, em_iters)
+        mu0_fit, mu1, s0, s1, p0, p1, r1 = _weighted_em(y, sw, mu0, sig_floor, wmin, sep_min, em_iters, pin)
 
         # responsibility-weighted calibrated log-variance per mode
         cal_lv = uncertainty_map[vvi, uui] / dpatch**2
@@ -122,7 +130,7 @@ def fit_mixture(
         cal0 = (sw * r0 * cal_lv).sum() / max((sw * r0).sum(), _TINY)
         cal1 = (sw * r1 * cal_lv).sum() / max((sw * r1).sum(), _TINY) if r1.sum() > 0 else cal0
 
-        modes[i] = (anchor[i], np.exp(mu1))
+        modes[i] = (anchor[i] if mu0_fit == mu0 else np.exp(mu0_fit), np.exp(mu1))
         sigmas[i] = (np.sqrt(s0**2 + cal0), np.sqrt(s1**2 + cal1))
         if not uniform_weights:
             weights[i] = (p0, p1)

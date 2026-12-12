@@ -39,6 +39,10 @@ class Depth(BaseClass, PriorUtils):
         "mixture_em_iters": 30,
         "mixture_contour_dilation": 1,  # ramp-pixel exclusion band (components)
         "mixture_uniform_weights": True,
+        # em only: mode 0 pinned to the read; False fits both modes (mode 0 started at the read), and the factor's two
+        # candidates are then the fitted clusters while lifting, the per-image scale and the dumps' obs_depths keep
+        # the read
+        "mixture_pin": True,
         # keypoints without a valid read get candidates from the valid cells of their fitting disk, used only by the
         # max-mixture factor in bundle adjustment; registration lifting, the per-image scale estimate, the truncation
         # multiplier and the triangulator keep using valid reads only
@@ -196,6 +200,7 @@ class Depth(BaseClass, PriorUtils):
                 self.data_prior_at_kps(self.kps),
                 candidates,
                 em_iters=self.conf.mixture_em_iters,
+                pin=self.conf.mixture_pin,
                 **common,
             )
         if self.conf.mixture_holes:

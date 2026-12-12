@@ -6,6 +6,7 @@ Usage (inside the container, CPU):
 
 Repeat 0 of the config. Observations, exact reference and read labels as in scripts/analyze_synthetic.py. Population:
 wrong reads with two modes neither of which lies within LOG_THRESH of z_ref (wrong reads with one mode are counted).
+The read and the two modes are reported apart: mode 0 is the read unless the config fits it (mixture_pin false).
 The patch is the mixture's fitting disk (mpsfm/sfm/scene/image/mixture.py): radius reconstruction.image.depth.
 mixture_radius cells of the internal prior map (normscale / max(w, h) of the image, bilinear resize of the prior)
 around floor(kp * scale), kp in COLMAP pixels; a cell is valid where the resized validity is 1 and the sky mask,
@@ -45,7 +46,7 @@ CAUSE_TEXT = {
     "outside": "(1) true surface outside the patch",
     "three_surfaces": "(2) three or more surfaces in the patch",
     "slanted": "(3) slanted true surface",
-    "blended": "(4) blended read, mode 2 on the other surface",
+    "blended": "(4) blended read, mode 1 on the other surface",
     "other": "(5) other",
 }
 
@@ -118,13 +119,13 @@ def inspect_run(mode, scene_name, set_id, imids, run_dir, parser, mask_path, rad
         m, d = maps[i], dumps[i]
         row = int(np.flatnonzero(d["p2Ds"] == p2d)[0])
         kp, c = d["kps"][row], o["unit"][j]
-        read, mode2 = c * d["obs_depths"][row], c * d["modes"][row, 1]
+        read, mode0, mode2 = c * d["obs_depths"][row], c * d["modes"][row, 0], c * d["modes"][row, 1]
         vv, uu = disk_cells(kp, m["scale"], m["scale"], radius, m["prior"].shape)
         cq, cz = m["cell_quad"][vv, uu], m["cell_z"][vv, uu]
         ok = m["valid"][vv, uu] & m["unmasked"][vv, uu]
         tq = int(o["quad"][j])
         names = {q: f"{qs[q][0]} {qs[q][1]}" for q in set(cq.tolist()) | {tq}}
-        cand = {"read": read, "mode2": mode2}
+        cand = {"read": read, "mode0": mode0, "mode2": mode2}
         dist = {k: {q: log_dist(r, cz[(cq == q) & ok]) for q in set(cq[ok].tolist())} for k, r in cand.items()}
         near = {k: min(dist[k], key=dist[k].get) if dist[k] else None for k in cand}
         z_true = cz[(cq == tq) & ok]
@@ -135,18 +136,18 @@ def inspect_run(mode, scene_name, set_id, imids, run_dir, parser, mask_path, rad
             "mode": mode, "scene": scene_name, "set": set_id, "imid": i, "name": m["name"], "p2d": p2d,
             "u": float(kp[0]), "v": float(kp[1]), "edge": bool(o["edge"][j]),
             "true_surface": names[tq], "true_fronto": qs[tq][:2] in FRONTO, "z_ref": float(o["z_ref"][j]),
-            "read": float(read), "mode2": float(mode2),
-            "e_read": float(np.log(read / o["z_ref"][j])), "e_mode2": float(np.log(mode2 / o["z_ref"][j])),
-            "read_surface": names.get(near["read"], ""), "read_dist": dist["read"].get(near["read"], np.inf),
-            "mode2_surface": names.get(near["mode2"], ""), "mode2_dist": dist["mode2"].get(near["mode2"], np.inf),
+            **{k: float(v) for k, v in cand.items()},
+            **{f"e_{k}": float(np.log(v / o["z_ref"][j])) for k, v in cand.items()},
+            **{f"{k}_surface": names.get(near[k], "") for k in cand},
+            **{f"{k}_dist": dist[k].get(near[k], np.inf) for k in cand},
             "surfaces_valid": surfaces, "n_surfaces_valid": len(set(cq[ok].tolist())),
             "true_in_patch": bool((cq == tq).any()), "true_in_valid": bool(len(z_true)),
             "true_only_masked": bool(on_true_valid.any() and not len(z_true)),
             "masked_share": float(1 - m["unmasked"][vv, uu].mean()),
             "true_spread": float(np.log(z_true.max() / z_true.min())) if len(z_true) else 0.0,
-            "cand_on_true": any(log_dist(r, z_true) <= LOG_THRESH for r in (read, mode2)),
+            "cand_on_true": any(log_dist(r, z_true) <= LOG_THRESH for r in (mode0, mode2)),
         }
-        rec["best_dist"] = min(abs(rec["e_read"]), abs(rec["e_mode2"]))
+        rec["best_dist"] = min(abs(rec["e_mode0"]), abs(rec["e_mode2"]))  # best of the two candidates (modes)
         cond, rec["cause"] = classify(rec)
         rec.update({f"cond_{k}": v for k, v in cond.items()})
         recs.append(rec)
@@ -203,17 +204,19 @@ def sheet(examples, path):
             ax.hist(vals, bins=20, color="0.7")
         lz = np.log(z)
         ax.axvspan(lz - LOG_THRESH, lz + LOG_THRESH, color="g", alpha=0.15)
-        for v, col, label in ((lz, "g", "true depth"), (np.log(rec["read"]), "k", "read (mode 1)"),
-                              (np.log(rec["mode2"]), "r", "mode 2")):
-            ax.axvline(v, color=col, lw=1.2, label=label)
-        allv = np.r_[vals, lz, np.log(rec["read"]), np.log(rec["mode2"])]
+        lines = [(lz, "g", "-", "true depth"), (np.log(rec["read"]), "k", ":", "read"),
+                 (np.log(rec["mode0"]), "b", "-", "mode 0"), (np.log(rec["mode2"]), "r", "-", "mode 1")]
+        for v, col, ls, label in lines:
+            ax.axvline(v, color=col, ls=ls, lw=1.2, label=label)
+        allv = np.r_[vals, lz, np.log(rec["read"]), np.log(rec["mode0"]), np.log(rec["mode2"])]
         ax.set_xlim(allv.min() - 0.1, allv.max() + 0.1)
         ax.set_xlabel("log depth of the patch's valid cells", fontsize=7)
         ax.tick_params(labelsize=7)
         ax.legend(fontsize=6)
         row[0].text(0, 1.12, f"{rec['mode']} {rec['name']} p2d {rec['p2d']} | {CAUSE_TEXT[rec['cause']]} | true "
                     f"{rec['true_surface']} {z:.2f} m | read {100 * rec['e_read']:+.0f} % on {rec['read_surface']} "
-                    f"| mode 2 {100 * rec['e_mode2']:+.0f} % on {rec['mode2_surface']} | masked "
+                    f"| mode 0 {100 * rec['e_mode0']:+.0f} % on {rec['mode0_surface']} | mode 1 "
+                    f"{100 * rec['e_mode2']:+.0f} % on {rec['mode2_surface']} | masked "
                     f"{100 * rec['masked_share']:.0f} % | {rec['surfaces_valid']}",
                     transform=row[0].transAxes, fontsize=7, va="bottom")
     fig.subplots_adjust(left=0.02, right=0.92, top=1 - 0.5 / fig.get_figheight(), hspace=0.5, wspace=0.2)
