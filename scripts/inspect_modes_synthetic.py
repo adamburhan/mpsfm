@@ -35,7 +35,7 @@ import yaml  # noqa: E402
 # scripts/ is on sys.path when run as a script
 import make_box_scene as scene  # noqa: E402
 from analyze_replica import LOG_THRESH, REPO, last_global_dumps, write_csv  # noqa: E402
-from analyze_synthetic import FRONTO, OwnIds, analyze_run, cam_to_world  # noqa: E402
+from analyze_synthetic import OwnIds, analyze_run, cam_to_world, fronto  # noqa: E402
 from inspect_modes_eth3d import CROP, PER_SHEET, SPAN, disk_cells, rel_log, window  # noqa: E402
 from table import parse_experiment, read_yaml  # noqa: E402
 
@@ -135,7 +135,7 @@ def inspect_run(mode, scene_name, set_id, imids, run_dir, parser, mask_path, rad
         rec = {
             "mode": mode, "scene": scene_name, "set": set_id, "imid": i, "name": m["name"], "p2d": p2d,
             "u": float(kp[0]), "v": float(kp[1]), "edge": bool(o["edge"][j]),
-            "true_surface": names[tq], "true_fronto": qs[tq][:2] in FRONTO, "z_ref": float(o["z_ref"][j]),
+            "true_surface": names[tq], "true_fronto": fronto(qs[tq]), "z_ref": float(o["z_ref"][j]),
             **{k: float(v) for k, v in cand.items()},
             **{f"e_{k}": float(np.log(v / o["z_ref"][j])) for k, v in cand.items()},
             **{f"{k}_surface": names.get(near[k], "") for k in cand},

@@ -11,7 +11,7 @@ same quads handed to Blender; Blender's Z pass of the middle frame cross-checks 
 Needs the bpy wheel (Python 3.13), numpy, Pillow, matplotlib and OpenEXR in one environment:
   uv venv --python 3.13 venv && uv pip install --python venv/bin/python bpy==5.3.1 numpy pillow matplotlib OpenEXR
   venv/bin/python scripts/make_box_scene.py --out <raw root> --textures <download dir> --figures <dir>
-  (--scene boxes_close --spacing 0.01 writes the low-parallax version next to it)
+  (--scene boxes_close --spacing 0.01 writes the low-parallax version next to it; --layout <seed> draws the boxes)
 Then: python mpsfm/data_proc/prepare/replica.py --root <raw root> --scenes boxes --traj-convention c2w ...
 """
 
@@ -48,6 +48,12 @@ BOXES = [
     (-0.45, 2.25, 0.25, 0.50, 0.25, 3),
     (1.75, 2.05, 0.25, 0.40, 0.25, 8),
 ]
+# --layout: boxes drawn from a seed; 9 on the floor at jittered x slots, 3 on floor boxes low enough to keep the stack
+# in view, narrower than their base and set back on it; depth = width
+LAYOUT_X, LAYOUT_JITTER = (-1.75, 1.75), 0.1
+LAYOUT_FRONT, LAYOUT_WIDTH, LAYOUT_HEIGHT = (1.8, 2.4), (0.25, 0.40), (0.45, 1.5)
+LAYOUT_STACK_BASE, LAYOUT_STACK_HEIGHT = 0.9, (0.4, 0.5)  # max height of a base box; height of a stacked box
+LAYOUT_GAP = 0.03  # m between floor boxes in top view
 # Poly Haven asset ids (CC0), colour map only; one per surface. An (r, g, b) tuple makes the surface plain.
 TEXTURES = {
     "wall": (0.75, 0.75, 0.72),
@@ -90,11 +96,34 @@ def c2w(centre):
     return T
 
 
-def box_extent(i):
-    """(x0, x1, y0, y1, z0, z1) of box i, standing on the floor or on the box it is stacked on."""
-    x, y, w, h, d, on = BOXES[i]
-    z0 = 0.0 if on is None else box_extent(on)[5]
+def box_extent(i, boxes=None):
+    """(x0, x1, y0, y1, z0, z1) of box i of boxes (default BOXES), on the floor or on the box it is stacked on."""
+    boxes = BOXES if boxes is None else boxes
+    x, y, w, h, d, on = boxes[i]
+    z0 = 0.0 if on is None else box_extent(on, boxes)[5]
     return x - w / 2, x + w / 2, y, y + d, z0, z0 + h
+
+
+def draw_layout(seed):
+    """BOXES drawn from a seed, redrawn until no two floor boxes meet in top view and three can carry a stack."""
+    rng = np.random.default_rng(seed)
+    while True:
+        boxes = []
+        for x in np.linspace(*LAYOUT_X, 9) + rng.uniform(-LAYOUT_JITTER, LAYOUT_JITTER, 9):
+            w = rng.uniform(*LAYOUT_WIDTH)
+            boxes.append((float(x), rng.uniform(*LAYOUT_FRONT), w, rng.uniform(*LAYOUT_HEIGHT), w, None))
+        ext = [box_extent(i, boxes) for i in range(9)]
+        meet = any(a[0] < b[1] + LAYOUT_GAP and b[0] < a[1] + LAYOUT_GAP and a[2] < b[3] + LAYOUT_GAP and
+                   b[2] < a[3] + LAYOUT_GAP for i, a in enumerate(ext) for b in ext[i + 1:])
+        low = [i for i in range(9) if boxes[i][3] <= LAYOUT_STACK_BASE]
+        if not meet and len(low) >= 3:
+            break
+    for on in sorted(rng.choice(low, 3, replace=False)):
+        x, y, w = boxes[on][:3]
+        w2 = rng.uniform(0.6, 0.85) * w
+        boxes.append((x + rng.uniform(-1, 1) * (w - w2) / 2, y + rng.uniform(0.2, 1) * (w - w2), w2,
+                      rng.uniform(*LAYOUT_STACK_HEIGHT), w2, int(on)))
+    return [tuple(round(v, 3) if isinstance(v, float) else v for v in b) for b in boxes]  # mm
 
 
 def crop_uv(width, height):
@@ -104,7 +133,7 @@ def crop_uv(width, height):
     return (0.0, lo, 1.0, hi) if width >= height else (lo, 0.0, hi, 1.0)
 
 
-def quads():
+def quads(boxes=None):
     """Scene as quads (surface, face, corner p0, edges e1 and e2, uv rectangle u0 v0 u1 v1 along e1 and e2). The wall,
     the floor and each box carry one copy of their texture; a box's faces are disjoint pieces of it (an unfolded
     net, one texel scale), so no texture content repeats inside a surface."""
@@ -115,8 +144,9 @@ def quads():
     fw, fd = FLOOR_SIZE
     out.append(("floor", "top", np.array([-fw / 2, WALL_DIST - fd, 0]), np.array([fw, 0, 0]), np.array([0, fd, 0]),
                 crop_uv(fw, fd)))
-    for i in range(len(BOXES)):
-        x0, x1, y0, y1, z0, z1 = box_extent(i)
+    boxes = BOXES if boxes is None else boxes
+    for i in range(len(boxes)):
+        x0, x1, y0, y1, z0, z1 = box_extent(i, boxes)
         w, d, h = x1 - x0, y1 - y0, z1 - z0
         ex, ey, ez = np.array([w, 0, 0]), np.array([0, d, 0]), np.array([0, 0, h])
         # net in metres: row of left, front, right, back (height h); top above front, bottom above back (height d)
@@ -402,7 +432,7 @@ def checks(out, qs):
 
     print(f"disparity per step (fx * baseline / z), dense {SPACING} m / sparse {SPARSE_STRIDE * SPACING:.2f} m: wall "
           f"{FX * SPACING / WALL_DIST:.2f} / {FX * SPARSE_STRIDE * SPACING / WALL_DIST:.2f} px; "
-          + "; ".join(f"box{b} at {BOXES[b][1]} m {FX * SPACING / BOXES[b][1]:.2f} / "
+          + "; ".join(f"box{b} at {BOXES[b][1]:.2f} m {FX * SPACING / BOXES[b][1]:.2f} / "
                       f"{FX * SPARSE_STRIDE * SPACING / BOXES[b][1]:.2f} px" for b in range(len(BOXES))))
 
 
@@ -466,7 +496,7 @@ def figures(out, fig_dir, qs):
 
 
 def main():
-    global SCENE, SPACING
+    global SCENE, SPACING, BOXES
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True, help="raw root: gets cam_params.json and boxes/")
     ap.add_argument("--textures", type=Path, required=True, help="download cache for the texture maps")
@@ -474,8 +504,11 @@ def main():
     ap.add_argument("--samples", type=int, default=SAMPLES)
     ap.add_argument("--scene", default=SCENE, help="scene name, for a second version of the scene")
     ap.add_argument("--spacing", type=float, default=SPACING, help="m between consecutive cameras")
+    ap.add_argument("--layout", type=int, help="seed of a drawn box layout (default: the fixed BOXES)")
     args = ap.parse_args()
     SCENE, SPACING = args.scene, args.spacing
+    if args.layout is not None:
+        BOXES = draw_layout(args.layout)
 
     qs = quads()
     poses = [c2w(c) for c in cam_centres()]
@@ -521,7 +554,7 @@ def main():
 
     meta = {
         "scene": SCENE, "world": "x right, y towards the wall, z up; cameras at y = 0", "wall_dist": WALL_DIST,
-        "wall_size": WALL_SIZE, "floor_size": FLOOR_SIZE, "cam_height": CAM_HEIGHT,
+        "wall_size": WALL_SIZE, "floor_size": FLOOR_SIZE, "cam_height": CAM_HEIGHT, "layout": args.layout,
         "boxes": [dict(zip(("x", "front", "width", "height", "depth", "on"), b), extent=box_extent(i))
                   for i, b in enumerate(BOXES)],
         "n_frames": N_FRAMES, "spacing": SPACING, "intrinsics": cam, "samples": args.samples, "seed": SEED,

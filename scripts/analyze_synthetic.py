@@ -32,21 +32,25 @@ from table import cal_error_auc, parse_experiment, read_yaml
 AUC_AT = [1, 3, 5]  # deg; from the per-pair errors the pipeline stores (it writes AUC at 1, 5, 20 itself)
 TRI_LOW = 2.0  # deg
 SUBSETS = ["all", "edge", "not_edge", "misread", "read_ok", "fronto", "slanted"]
-FRONTO = {("wall", "front")} | {(f"box{i}", "front") for i in range(len(scene.BOXES))}  # faces facing the cameras
 _MAPS = {}  # (images dir, true image id) -> ray-cast quad index map
 
 
 def scene_quads(rgb_dir):
-    """The scene's quads; exits if the scene.json next to the images differs from scripts/make_box_scene.py."""
+    """The scene's quads with the boxes of the scene.json next to the images; exits if its wall, floor or intrinsics
+    differ from scripts/make_box_scene.py."""
     meta = json.loads((Path(rgb_dir).resolve().parent / "scene.json").read_text())
-    keys = ("x", "front", "width", "height", "depth", "on")
-    got = [meta["wall_dist"], meta["wall_size"], meta["floor_size"], [[b[k] for k in keys] for b in meta["boxes"]],
+    got = [meta["wall_dist"], meta["wall_size"], meta["floor_size"],
            [meta["intrinsics"][k] for k in ("w", "h", "fx", "fy", "cx", "cy")]]
-    want = [scene.WALL_DIST, list(scene.WALL_SIZE), list(scene.FLOOR_SIZE), [list(b) for b in scene.BOXES],
+    want = [scene.WALL_DIST, list(scene.WALL_SIZE), list(scene.FLOOR_SIZE),
             [scene.W, scene.H, scene.FX, scene.FY, scene.CX, scene.CY]]
     if got != want:
         sys.exit(f"{rgb_dir}: scene.json differs from the scene in scripts/make_box_scene.py")
-    return scene.quads()
+    return scene.quads([tuple(b[k] for k in ("x", "front", "width", "height", "depth", "on")) for b in meta["boxes"]])
+
+
+def fronto(quad):
+    """The wall's and the boxes' front faces, which face the cameras."""
+    return quad[1] == "front"
 
 
 def near_quads(qmap, uv):
@@ -165,8 +169,9 @@ def observations(rec, reg, parser, s, dumps, lms):
         cols["ref_shift"].append(np.abs(np.log(z_ref[keep]) - np.log(z_tri[keep])))
         cols["edge"].append(edge_flags(xy[keep] - 0.5, gt)[0])
         cols["quad"].append(quad[keep])
-        cols["fronto"].append(np.array([parser.quads[q][:2] in FRONTO for q in quad[keep]], bool))
-        for k, v in (("imid", np.full(len(obs), i)), ("p2d", p2ds), ("z_ref", z_ref), ("z_est", z_est)):
+        cols["fronto"].append(np.array([fronto(parser.quads[q]) for q in quad[keep]], bool))
+        for k, v in (("imid", np.full(len(obs), i)), ("p2d", p2ds), ("z_ref", z_ref), ("z_est", z_est),
+                     ("true_imid", np.full(len(obs), parser.ids[i])), ("pid", np.array([pid for _, pid in obs]))):
             cols[k].append(v[keep])
         cols["uv"].append(xy[keep] - 0.5)
         for k, v in flags.items():
@@ -259,6 +264,36 @@ def aucs(run_dir, n_set):
     return [100 * a for a in cal_error_auc(errors, AUC_AT)], True
 
 
+def landmark_counts(o):
+    """Landmarks with a kept observation, and those whose kept observations are at least half edge keypoints."""
+    pids, inv = np.unique(o["pid"], return_inverse=True)
+    edge_share = np.bincount(inv, o["edge"]) / np.bincount(inv)
+    return len(pids), int((edge_share >= 0.5).sum())
+
+
+def common_rows(runs, a, b):
+    """Rows of the common table: every run on the keypoints (true image, position in pixels) that configs a and b both
+    keep at its scene, mode, set and repeat; subsets all and edge, with the run's landmark counts. The position, not
+    the keypoint index, matches the COLMAP arm, whose model numbers its images apart."""
+    def keys(o):
+        return [(i, tuple(uv)) for i, uv in zip(o["true_imid"].tolist(), np.round(o["uv"], 2).tolist())]
+
+    rows, missing = [], set()
+    for (scene_name, mode, set_id, stem, r), (o, res, auc) in runs.items():
+        pair = [runs.get((scene_name, mode, set_id, c, r)) for c in (a, b)]
+        if None in pair:
+            missing.add((scene_name, mode, set_id, r))
+            continue
+        common = set(keys(pair[0][0])) & set(keys(pair[1][0]))
+        on = np.array([k in common for k in keys(o)], bool)
+        run = list(landmark_counts(o)) + [f"{res['tri_median']:.3f}", f"{auc[AUC_AT.index(5)]:.2f}"]
+        for subset, sel in (("all", on), ("edge", on & o["edge"])):
+            e = o["err"][sel]
+            stats = [f"{np.median(e):.4f}", share(e > LOG_THRESH)] if len(e) else ["", ""]
+            rows.append([scene_name, mode, stem, r, set_id, subset, len(e)] + stats + run)
+    return rows, sorted(missing)
+
+
 def fmt_range(vals, digits=1):
     vals = [v for v in vals if v is not None and np.isfinite(v)]
     if not vals:
@@ -272,6 +307,8 @@ def main():
     ap.add_argument("experiment")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--scenes", nargs="+")
+    ap.add_argument("--common", nargs=2, metavar="CONFIG", help="two config stems: <experiment>_common.csv on the "
+                    "keypoints both keep")
     args = ap.parse_args()
 
     from mpsfm.data_proc.replica import ReplicaDataset, ReplicaParser
@@ -285,7 +322,7 @@ def main():
     pose_header += ["ref_vs_triangulated_median"]  # |log z_ref - log z of the track triangulated with true poses|
     geo_header = ["scene", "mode", "config", "repeat", "set", "subset", "n", "err_median", "err_mean", "err_q90"]
     geo_header += [f"share_err_gt_{LOG_THRESH}", "share_two_modes", "share_truth_in_modes", "share_selected_right"]
-    pose, geo, bad, summary = [], [], [], defaultdict(list)
+    pose, geo, bad, summary, kept = [], [], [], defaultdict(list), {}
     for scene in args.scenes or exp["SCENES"]:
         parser = ReplicaParser(scene)
         for mode in exp["MODES"]:
@@ -318,6 +355,7 @@ def main():
                         pose.append(row)
                         rows = geometry_rows(head, o)
                         geo += rows
+                        kept[(scene, mode, set_id, stem, r)] = (o, res, auc)
                         summary[(mode, stem)][-1].update(
                             cerr=np.median(res["cerr"]), rerr=np.median(res["rerr"]),
                             **{sub: float(rw[7]) * 100 if rw[7] != "" else None for sub, rw in zip(SUBSETS, rows)},
@@ -340,6 +378,33 @@ def main():
     print(f"\nmissing or failed runs: {len(bad)}")
     for b in bad:
         print("  ", *b)
+    if args.common:
+        common_summary(args, exp, stems, kept)
+
+
+def common_summary(args, exp, stems, kept):
+    """Writes <experiment>_common.csv and prints its means over repeats and scenes per mode and config."""
+    rows, missing = common_rows(kept, *args.common)
+    header = ["scene", "mode", "config", "repeat", "set", "subset", "n", "err_median", f"share_err_gt_{LOG_THRESH}",
+              "n_landmarks", "n_edge_landmarks", "tri_angle_median_deg", "auc@5"]
+    write_csv(args.out / f"{args.experiment}_common.csv", header, rows)
+    print(f"\ncommon keypoints of {' and '.join(args.common)}: mean over repeats and scenes; median triangulation "
+          f"angle deg | AUC@5 | all: n, median err %, share > {100 * LOG_THRESH:g} % | edge: n, median err %, share")
+    for mode in exp["MODES"]:
+        print(f"{mode}:")
+        for stem in stems:
+            sel = {sub: [rw for rw in rows if rw[1:3] == [mode, stem] and rw[5] == sub] for sub in ("all", "edge")}
+            if not sel["all"]:
+                continue
+
+            def mean(sub, col, k=1.0, digits=2):
+                vals = [float(rw[col]) * k for rw in sel[sub] if rw[col] != ""]
+                return f"{np.mean(vals):.{digits}f}" if vals else "-"
+
+            print(f"  {stem:28s} {mean('all', 11)} | {mean('all', 12)} | " + " | ".join(
+                f"{mean(sub, 6, digits=0):>5s} {mean(sub, 7, 100)} {mean(sub, 8, 100)}" for sub in ("all", "edge")))
+    if missing:
+        print(f"no common set (a run of {' or '.join(args.common)} missing): " + ", ".join(map(str, missing)))
 
 
 if __name__ == "__main__":
